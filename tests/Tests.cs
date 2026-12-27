@@ -1,0 +1,228 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Reflection;
+using System.Windows.Forms;
+
+class Tests {
+    static int passed;
+    internal static string dir;
+    static void Test(string name,Action a){
+        var sw=Stopwatch.StartNew();a();Console.WriteLine("PASS {0} ({1} ms)",name,sw.ElapsedMilliseconds);passed++;
+    }
+    static void Denied(Action a){
+        try{a();}catch(Exception){return;}
+        throw new Exception("expected refusal");
+    }
+    static void Ok(bool v){if(!v)throw new Exception("check failed");}
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool CreateHardLinkW(string link,string src,IntPtr zero);
+    static string Leaf(){return Guid.NewGuid().ToString("N")+".jsc";}
+    static string Fixture(StageRoot r){
+        string leaf=Leaf();
+        using(var a=new StageRoot.Lease(r,new Consent(true,true),leaf,false)){a.Store(Cipher.Random(StageRoot.FrameSize));}
+        r.Inspect(leaf);return leaf;
+    }
+    static void Storage(){
+        var folder=Path.Combine(dir,"teststage");
+        using(var r=new StageRoot(folder)){
+            Test("no permission, no file",()=>{
+                Denied(()=>r.New(new Consent(false,true)));Denied(()=>r.New(new Consent(true,false)));Ok(r.List().Length==0);
+            });
+            Test("single-use consent, exact file only",()=>{
+                var c=new Consent(true,true);string leaf;
+                string neighbor=Path.Combine(folder,"我的资料.txt");File.WriteAllText(neighbor,"keep");
+                using(var l=r.New(c)){leaf=l.Leaf;l.Store(Cipher.Random(StageRoot.FrameSize));Denied(()=>r.New(c));}
+                Ok(r.Absent(leaf)&&File.ReadAllText(neighbor)=="keep");
+            });
+            Test("same name at creation and replacement",()=>{
+                string leaf=Fixture(r),path=Path.Combine(folder,leaf);
+                Denied(()=>new StageRoot.Lease(r,new Consent(true,true),leaf,true));
+                r.Inspect(leaf);
+                File.Move(path,path+".retained");File.Copy(path+".retained",path);
+                Denied(()=>r.RemoveConfirmed(r.Inspect(leaf),true));Ok(File.Exists(path)&&File.Exists(path+".retained"));
+            });
+            Test("even another valid same-name object requires fresh approval",()=>{
+                string leaf=Fixture(r),path=Path.Combine(folder,leaf);
+                var old=r.Inspect(leaf);
+                File.Move(path,path+".original");
+                using(var second=new StageRoot.Lease(r,new Consent(true,true),leaf,false)){
+                    second.Store(Cipher.Random(StageRoot.FrameSize));
+                }
+                var current=r.Inspect(leaf);
+                Denied(()=>r.RemoveConfirmed(old,true));
+                Ok(File.Exists(path)&&File.Exists(path+".original"));
+                r.RemoveConfirmed(current,true);Ok(r.Absent(leaf)&&File.Exists(path+".original"));
+            });
+            Test("interrupted stage, revoke then approve",()=>{
+                string leaf=Fixture(r);
+                Denied(()=>r.RemoveConfirmed(r.Inspect(leaf),false));r.Inspect(leaf);
+                r.RemoveConfirmed(r.Inspect(leaf),true);Ok(r.Absent(leaf));
+            });
+            Test("locked orphan remains untouched",()=>{
+                string leaf=Fixture(r);
+                using(var f=File.OpenRead(Path.Combine(folder,leaf)))Denied(()=>r.RemoveConfirmed(r.Inspect(leaf),true));
+                r.Inspect(leaf);r.RemoveConfirmed(r.Inspect(leaf),true);
+            });
+            Test("hard link refusal",()=>{
+                string leaf=Fixture(r),path=Path.Combine(folder,leaf);
+                Ok(CreateHardLinkW(path+".link",path,IntPtr.Zero));
+                Denied(()=>r.RemoveConfirmed(r.Inspect(leaf),true));Ok(File.Exists(path)&&File.Exists(path+".link"));
+            });
+            Test("tamper, unknown, traversal rejected",()=>{
+                string leaf=Fixture(r),path=Path.Combine(folder,leaf);
+                using(var f=new FileStream(path,FileMode.Append,FileAccess.Write))f.WriteByte(9);
+                Denied(()=>r.RemoveConfirmed(r.Inspect(leaf),true));Ok(File.Exists(path));
+                Denied(()=>r.RemoveConfirmed(r.Inspect("..\\a.jsc"),true));
+                var other=Leaf();File.WriteAllText(Path.Combine(folder,other),"keep");Denied(()=>r.RemoveConfirmed(r.Inspect(other),true));
+                Ok(File.ReadAllText(Path.Combine(folder,other))=="keep");
+            });
+        }
+    }
+    static void ManyFiles(){
+        using(var root=new StageRoot(Path.Combine(dir,"pages"))){
+            for(int i=0;i<110;i++)File.WriteAllText(Path.Combine(root.Folder,Leaf()),"unrelated");
+            var actual=Fixture(root);
+            var first=root.List();var second=root.List(100);
+            Ok(first.Length==101&&second.Length==11&&first.Take(100).Concat(second).Contains(actual));
+            Ok(first.Take(100).Concat(second).Distinct().Count()==111);
+            root.RemoveConfirmed(root.Inspect(actual),true);
+            Ok(Directory.GetFiles(root.Folder).Length==110);
+        }
+    }
+    static void Pair(int backend){
+        using(var stop=new CancellationTokenSource(60000)){
+            var invite=new TaskCompletionSource<string>();
+            string destination=Path.Combine(dir,"out");
+            byte[] input=Compute.Sample();
+            Task<string> host=Task.Run(()=>Session.Host(IPAddress.Loopback,input,destination,v=>invite.TrySetResult(v),m=>{},stop.Token));
+            try{
+                if(Task.WaitAny(new Task[]{host,invite.Task},15000)!=1){host.GetAwaiter().GetResult();throw new TimeoutException();}
+                Session.Provide(invite.Task.Result,new Consent(true,true),backend,m=>{},stop.Token);
+                string file=host.GetAwaiter().GetResult();Compute.Verify(input,File.ReadAllBytes(file));
+            }finally{stop.Cancel();}
+        }
+    }
+    static Process LabProcess(string command){
+        var info=new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,command){
+            UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
+            RedirectStandardError=true
+        };
+        return Process.Start(info);
+    }
+    static void TwoClients(){
+        using(var timeout=new CancellationTokenSource(45000))
+        using(var child=LabProcess("--provider-fixture")){
+            try{
+                var input=Compute.Sample();
+                var output=Session.Host(IPAddress.Loopback,input,Path.Combine(dir,"pair"),value=>{
+                    if(value==null)return;
+                    child.StandardInput.WriteLine(value);
+                    child.StandardInput.Close();
+                },m=>{},timeout.Token);
+                Ok(child.WaitForExit(12000)&&child.ExitCode==0);
+                Compute.Verify(input,File.ReadAllBytes(output));
+            }finally{if(!child.HasExited)child.Kill();}
+        }
+    }
+    static void ExitCheck(){
+        using(var child=LabProcess("--exit-fixture")){
+            var line=child.StandardOutput.ReadLineAsync();
+            try{
+                Ok(line.Wait(15000)&&line.Result!=null);
+                string[] parts=line.Result.Split('/');
+                Guid guid;
+                Ok(parts.Length==2&&Guid.TryParseExact(parts[0],"N",out guid));
+                string test=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"lab-"+parts[0],"provider");
+                using(var r=new StageRoot(test)){
+                    Ok(!r.Absent(parts[1]));
+                    child.Kill();Ok(child.WaitForExit(10000));
+                    Ok(r.Absent(parts[1]));
+                }
+            }finally{if(!child.HasExited)child.Kill();}
+        }
+    }
+    static void Desktop(){
+        Application.EnableVisualStyles();
+        Control.CheckForIllegalCrossThreadCalls=true;
+        using(var f=new Desk()){
+            f.ShowInTaskbar=false;f.StartPosition=FormStartPosition.Manual;f.Location=new System.Drawing.Point(-5000,-5000);f.Show();
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            Application.DoEvents();
+            f.ExerciseChanges();
+            for(int i=0;i<3;i++)f.Preview(i,Path.Combine(dir,"screen"+i+".png"));
+            f.Demo(0);
+            var t=Stopwatch.StartNew();
+            while(!f.Finished&&t.ElapsedMilliseconds<45000){Application.DoEvents();Thread.Sleep(10);}
+            if(!f.Finished||!f.Complete||f.AuthorizedButtons)throw new Exception("Demo "+f.DebugStatus);
+            f.Demo(0);f.StopDemo();t.Restart();
+            while(!f.Finished&&t.ElapsedMilliseconds<15000){Application.DoEvents();Thread.Sleep(10);}
+            if(!f.Finished||f.Complete||f.AuthorizedButtons||!f.DebugStatus.Contains("未取得完整清理确认"))throw new Exception("Cancel "+f.DebugStatus);
+            f.Close();
+        }
+    }
+    [STAThread] public static int Main(string[] args){
+        if(args.Length==1&&args[0]=="--compute")return Compute.Child();
+        try{
+            dir=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"lab-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            if(args.Length==1&&args[0]=="--exit-fixture"){
+                using(var root=new StageRoot())
+                using(var lease=root.New(new Consent(true,true))){
+                    lease.Store(Cipher.Random(StageRoot.FrameSize));
+                    Console.WriteLine(Path.GetFileName(dir).Substring(4)+"/"+lease.Leaf);
+                    Console.Out.Flush();Thread.Sleep(25000);
+                }
+                return 0;
+            }
+            if(args.Length==1&&args[0]=="--provider-fixture"){
+                using(var timeout=new CancellationTokenSource(45000)){
+                    string invitation=Console.ReadLine();
+                    Ok(IPAddress.IsLoopback(Session.Destination(invitation)));
+                    Session.Provide(invitation,new Consent(true,true),0,m=>{},timeout.Token);
+                    using(var r=new StageRoot())Ok(r.List().Length==0);
+                }
+                return 0;
+            }
+            if(args.Length==1&&args[0]=="--cuda"){
+                Test("CUDA 2048 outputs, encrypted loopback, GPU zero readback and release",()=>Pair(3));
+                using(var r=new StageRoot())Ok(r.List().Length==0);
+                return 0;
+            }
+            Storage();
+            Test("second page remains reachable, 110 unknown files preserved",ManyFiles);
+            Test("unexpected exit closes only the test lease",ExitCheck);
+            Test("independent provider and initiator processes over loopback",TwoClients);
+            Test("altered AES-GCM tag cannot commit",()=>{
+                byte[] secret=Cipher.Random(32),nonce=Cipher.Random(12),tag=new byte[16],a=Cipher.Random(32),src=Cipher.Random(8192),dst=new byte[8192];
+                try{
+                    Cipher.Gcm(true,secret,nonce,a,src,dst,tag);tag[0]^=1;
+                    Denied(()=>Cipher.Gcm(false,secret,nonce,a,dst,src,tag));Ok(src.All(b=>b==0));
+                }finally{Cipher.Zero(secret);Cipher.Zero(src);}
+            });
+            Test("public IP, malformed invite and out-of-range input refused",()=>{
+                Ok(!Session.IsPrivate(IPAddress.Parse("203.0.113.1")));Denied(()=>Session.Destination("invalid"));
+                var bytes=Compute.Sample();Buffer.BlockCopy(BitConverter.GetBytes(float.NaN),0,bytes,0,4);Denied(()=>Compute.CheckInput(bytes));
+            });
+            Test("missing or wrong cleanup receipt rejected",()=>{
+                Denied(()=>Session.RequireReceipt(new byte[]{0,1,1,0},1));Denied(()=>Session.RequireReceipt(new byte[]{1,0,1,1},1));
+            });
+            Test("TLS13 loopback CPU, 2048 verified values",()=>Pair(0));
+            if(!args.Contains("--cpu"))Test("TLS13 loopback D3D11, 2048 verified values",()=>Pair(1));
+            Test("junction refused",()=>{
+                string path=Environment.GetEnvironmentVariable("JS_LAB_ALIAS");
+                Ok(Directory.Exists(path));
+                Denied(()=>{using(var r=new StageRoot(path)){}});
+            });
+            Test("GUI dual consent, change resets, run, stop and no reuse",Desktop);
+            Test("no live encrypted file remains",()=>{using(var r=new StageRoot())Ok(r.List().Length==0);});
+            Console.WriteLine("Checks passed: "+passed);return 0;
+        }catch(Exception e){Console.Error.WriteLine(e.GetType().Name+" "+e.GetBaseException().Message+" "+e.StackTrace);return 1;}
+    }
+}
