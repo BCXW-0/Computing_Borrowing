@@ -10,6 +10,8 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 
+internal enum Phase { Ready,Connecting,Paired,Saved,Cleared }
+
 internal static class Session {
     internal static readonly string[] Backends={"CPU","Direct3D 11 · AMD / Intel","Direct3D 11 · NVIDIA","CUDA · NVIDIA（试验）"};
     public static bool IsPrivate(IPAddress ip){
@@ -80,7 +82,7 @@ internal static class Session {
     static void Check(SslStream s,byte mark,byte[] id){
         if(s.ReadByte()!=mark||!Equal(Compute.Read(s,32),id))throw new InvalidDataException("本轮确认缺失。");
     }
-    public static string Host(IPAddress bind,byte[] input,string output,Action<string> ready,Action<string> log,CancellationToken stop){
+    public static string Host(IPAddress bind,byte[] input,string output,Action<string> ready,Action<string> log,CancellationToken stop,Action<Phase> report=null){
         Compute.CheckInput(input);
         if(!IsPrivate(bind))throw new ArgumentException();
         var listener=new TcpListener(bind,0);listener.Server.ExclusiveAddressUse=true;
@@ -108,6 +110,7 @@ internal static class Session {
                     try{if(!Equal(ticket,received))throw new AuthenticationException();}
                     finally{Cipher.Zero(received);}
                     int backend=tls.ReadByte();Compute.Require(backend>=0&&backend<Backends.Length);
+                    if(report!=null)report(Phase.Paired);
                     log("TLS 1.3 配对通过。机主已授权本轮计算与清理。");
                     log("已选 "+Backends[backend]+"。正在发送 18 KiB 输入。");
                     stop.ThrowIfCancellationRequested();
@@ -116,6 +119,7 @@ internal static class Session {
                     result=Compute.Decrypt(owner,id,frame);
                     Compute.Verify(input,result);stop.ThrowIfCancellationRequested();
                     saved=Save(result,output,log);
+                    if(report!=null)report(Phase.Saved);
                     log("成果已核对并保存到本机。等待提供端清理回执。");
                     Compute.Write(tls,new byte[]{0x43},id,Hash(frame));
                     Check(tls,0x52,id);
@@ -134,7 +138,7 @@ internal static class Session {
     internal static void RequireReceipt(byte[] p,int backend){
         Compute.Require(Equal(p,new byte[]{(byte)backend,1,1,(byte)(backend==0?0:1)}));
     }
-    public static void Provide(string code,Consent consent,int backend,Action<string> log,CancellationToken stop){
+    public static void Provide(string code,Consent consent,int backend,Action<string> log,CancellationToken stop,Action<Phase> report=null){
         if(backend<0||backend>=Backends.Length)throw new ArgumentException();
         IPAddress ip=Destination(code);
         byte[] b=Decode(code);
@@ -159,6 +163,7 @@ internal static class Session {
                             Compute.Write(tls,ticket,new byte[]{(byte)backend});
                             byte[] id=Compute.Read(tls,32),pub=Compute.Read(tls,384);
                             input=Compute.Read(tls,Compute.Input);
+                            if(report!=null)report(Phase.Paired);
                             log("已连接发起端，正在计算。仅执行内置矩阵运算。");
                             byte[] encrypted;
                             try{encrypted=Compute.Run(backend,id,pub,input,stop);}
@@ -169,6 +174,7 @@ internal static class Session {
                             log("密文已发出，等待发起端确认保存。");
                             Check(tls,0x43,id);
                             Compute.Require(Equal(Hash(staged),Compute.Read(tls,32)));
+                            if(report!=null)report(Phase.Saved);
                             removed=file.CloseAndCheck();
                             if(!removed)throw new IOException("暂存文件路径待复核。");
                             Compute.Write(tls,new byte[]{0x52},id,new byte[]{(byte)backend,1,1,(byte)(backend==0?0:1)});

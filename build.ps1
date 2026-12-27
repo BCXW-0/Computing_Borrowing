@@ -6,7 +6,11 @@ try {
     if(-not(Test-Path -LiteralPath $compiler)){throw 'Install Windows .NET Framework 4.8 with the x64 C# compiler.'}
     [void](New-Item -ItemType Directory -Path build -Force)
     $sources=(Get-ChildItem -Path 'src' -File -Filter '*.cs').FullName
-    $argsCommon=@('/nologo','/platform:x64','/codepage:65001','/optimize+','/reference:System.Security.dll','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/resource:src\layer.ptx,layer.ptx')
+    & $compiler /nologo /codepage:65001 /optimize+ /nowarn:0649 /target:exe /out:build\MakeIcon.exe src\Design.cs tools\MakeIcon.cs
+    if($LASTEXITCODE -ne 0){throw 'Icon helper build failed.'}
+    & .\build\MakeIcon.exe build\JieSuan.ico
+    if($LASTEXITCODE -ne 0){throw 'Icon generation failed.'}
+    $argsCommon=@('/nologo','/win32icon:build\JieSuan.ico','/platform:x64','/codepage:65001','/optimize+','/reference:System.Security.dll','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/resource:src\layer.ptx,layer.ptx')
     & $compiler @argsCommon /target:winexe /out:build\JieSuan.exe @sources
     if($LASTEXITCODE -ne 0){throw 'Application build failed.'}
     if($Test){

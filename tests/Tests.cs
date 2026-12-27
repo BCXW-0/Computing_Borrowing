@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Drawing;
 using System.Linq;
 using System.Net;
 using System.Threading;
@@ -148,22 +149,37 @@ class Tests {
             }finally{if(!child.HasExited)child.Kill();}
         }
     }
+    static void Layouts(){
+        var original=Look.Scale;
+        try{
+            foreach(float scale in new[]{1f,1.25f,1.5f,2f}){
+                Look.Scale=scale;
+                using(var f=new Desk()){
+                    f.ShowInTaskbar=false;f.StartPosition=FormStartPosition.Manual;
+                    f.Location=new System.Drawing.Point(-5000,-5000);f.Show();
+                    Application.DoEvents();f.CheckLayout(dir,((int)(scale*100)).ToString());f.Close();
+                }
+            }
+        }finally{Look.Scale=original;}
+    }
     static void Desktop(){
-        Application.EnableVisualStyles();
         Control.CheckForIllegalCrossThreadCalls=true;
         using(var f=new Desk()){
             f.ShowInTaskbar=false;f.StartPosition=FormStartPosition.Manual;f.Location=new System.Drawing.Point(-5000,-5000);f.Show();
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             Application.DoEvents();
             f.ExerciseChanges();
-            for(int i=0;i<3;i++)f.Preview(i,Path.Combine(dir,"screen"+i+".png"));
+            for(int i=0;i<4;i++)f.Preview(i,Path.Combine(dir,"screen"+i+".png"));
+            f.CheckWaiting(dir);
             f.Demo(0);
             var t=Stopwatch.StartNew();
             while(!f.Finished&&t.ElapsedMilliseconds<45000){Application.DoEvents();Thread.Sleep(10);}
             if(!f.Finished||!f.Complete||f.AuthorizedButtons)throw new Exception("Demo "+f.DebugStatus);
+            f.Preview(1,Path.Combine(dir,"success.png"));
             f.Demo(0);f.StopDemo();t.Restart();
             while(!f.Finished&&t.ElapsedMilliseconds<15000){Application.DoEvents();Thread.Sleep(10);}
             if(!f.Finished||f.Complete||f.AuthorizedButtons||!f.DebugStatus.Contains("未取得完整清理确认"))throw new Exception("Cancel "+f.DebugStatus);
+            f.Preview(1,Path.Combine(dir,"stop.png"));
             f.Close();
         }
     }
@@ -195,6 +211,10 @@ class Tests {
                 using(var r=new StageRoot())Ok(r.List().Length==0);
                 return 0;
             }
+            if(args.Contains("--layout")){
+                Program.Setup();Layouts();Desktop();
+                Console.WriteLine("Desktop and layout tests passed");return 0;
+            }
             Storage();
             Test("second page remains reachable, 110 unknown files preserved",ManyFiles);
             Test("unexpected exit closes only the test lease",ExitCheck);
@@ -220,9 +240,99 @@ class Tests {
                 Ok(Directory.Exists(path));
                 Denied(()=>{using(var r=new StageRoot(path)){}});
             });
+            Program.Setup();
+            Test("GUI scaling, keyboard navigation, consent and invalid invitation",Layouts);
             Test("GUI dual consent, change resets, run, stop and no reuse",Desktop);
             Test("no live encrypted file remains",()=>{using(var r=new StageRoot())Ok(r.List().Length==0);});
             Console.WriteLine("Checks passed: "+passed);return 0;
         }catch(Exception e){Console.Error.WriteLine(e.GetType().Name+" "+e.GetBaseException().Message+" "+e.StackTrace);return 1;}
     }
+}
+
+// These helpers are compiled into Tests.exe only.
+internal sealed partial class Desk {
+    internal void CheckLayout(string folder,string suffix){
+        var original=Size;
+        foreach(int width in new[]{1104,1010,1340}){
+            Size=new Size(D(width),D(732));
+            Switch(1);Application.DoEvents();
+            if(backend.Right>views[1].Width||Look.Width(clean.Text,clean.Font)>clean.Width-D(31)||
+                Look.Width(lend.Text,lend.Font)>lend.Width-D(31)||backend.Left<=code.Parent.Right||
+                progress.Left<=views[1].Right||progress.Right>body.Width||local.Bottom>views[1].Height)
+                throw new Exception("Layout "+width+" "+suffix);
+            if(width==1010){
+                backend.SelectedIndex=3;
+                Preview(1,Path.Combine(folder,"small"+suffix+".png"));
+                backend.SelectedIndex=0;
+            }
+        }
+        Size=new Size(D(856),D(560));Application.DoEvents();
+        if(!scroll.HorizontalScroll.Visible||!scroll.VerticalScroll.Visible)
+            throw new Exception("Expected scrollable layout");
+        Size=original;Switch(0);Application.DoEvents();
+        if(!quick.Visible)throw new Exception("Missing demo shortcut");
+        quick.PerformClick();
+        if(page!=1||AuthorizedButtons||lend.Checked||clean.Checked||code.TextLength!=0)
+            throw new Exception("Trial cannot grant consent");
+        lend.Checked=clean.Checked=true;
+        Preview(1,Path.Combine(folder,"ready"+suffix+".png"));
+        Switch(3);
+        if(lend.Checked||clean.Checked||AuthorizedButtons)throw new Exception("Leaving provider must reset");
+        helpExit.PerformClick();
+        if(page!=1)throw new Exception("Help return");
+        code.Text=new string('z',101);lend.Checked=clean.Checked=true;
+        if(AuthorizedButtons||!join.Visible||local.Visible)throw new Exception("Rejected invitation");
+        Switch(0);Application.DoEvents();
+    }
+    internal void CheckWaiting(string folder){
+        Switch(0);address.SelectedIndex=0;
+        host.PerformClick();
+        var t=Stopwatch.StartNew();
+        while(!copy.Enabled&&run!=null&&t.ElapsedMilliseconds<20000){Application.DoEvents();Thread.Sleep(10);}
+        if(!copy.Enabled||!stop.Visible||stop.Right>bar.Width-D(270)||!progress.Visible||
+            host.Enabled||invitation==null||history.All.Contains(invitation))throw new Exception("Waiting controls");
+        Switch(1);if(page!=0)throw new Exception("Busy navigation");
+        Preview(0,Path.Combine(folder,"waiting.png"));
+        var m=new Message();
+        ProcessCmdKey(ref m,Keys.Escape);t.Restart();
+        while(!Finished&&t.ElapsedMilliseconds<10000){Application.DoEvents();Thread.Sleep(10);}
+        if(!Finished||copy.Enabled||invitation!=null||!host.Enabled||stop.Visible||Complete)
+            throw new Exception("Invite was not cancelled");
+        progress.Set(Phase.Saved);progress.Interrupted();
+        if(!progress.Saved||progress.Done)throw new Exception("Missing cleanup receipt");
+        progress.Set(Phase.Ready);
+    }
+    internal void Preview(int i,string path){
+        Switch(i);Application.DoEvents();
+        using(var img=new Bitmap(Width,Height)){DrawToBitmap(img,new Rectangle(0,0,Width,Height));img.Save(path);}
+    }
+    internal void ExerciseChanges(){
+        Switch(1);lend.Checked=true;clean.Checked=true;
+        if(!local.Enabled)throw new Exception("demo disabled");
+        backend.ExerciseMenu(1);
+        if(lend.Checked||clean.Checked||AuthorizedButtons)throw new Exception("backend consent leak");
+        lend.Checked=true;clean.Checked=true;code.Text="invalid";
+        if(lend.Checked||clean.Checked||AuthorizedButtons)throw new Exception("input consent leak");
+        code.Clear();backend.ExerciseMenu(0);
+        var msg=new Message();
+        ProcessCmdKey(ref msg,Keys.F1);
+        if(page!=3)throw new Exception("Help shortcut");
+        ProcessCmdKey(ref msg,Keys.Escape);
+        if(page!=1||AuthorizedButtons)throw new Exception("Return shortcut");
+        ProcessCmdKey(ref msg,Keys.Control|Keys.Tab);
+        if(page!=2)throw new Exception("Navigation shortcut");
+    }
+    internal void StopDemo(){Cancel();}
+    internal bool AuthorizedButtons{get{return local.Enabled||join.Enabled;}}
+    internal void Demo(int n){
+
+        Switch(1);backend.SelectedIndex=n;lend.Checked=true;
+        if(AuthorizedButtons)throw new Exception("cleanup must be opt-in");
+        clean.Checked=true;
+        if(!local.CanSelect)throw new Exception("Both consents should enable demo.");
+        local.PerformClick();if(run==null)throw new Exception("did not start");
+    }
+    internal bool Finished{get{return run==null;}}
+    internal string DebugStatus {get{return summary.Text+" "+history.All;}}
+    internal bool Complete{get{return progress.Done&&summary.Text=="成果已保存，应用清理已确认";}}
 }
