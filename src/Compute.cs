@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Diagnostics;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Reflection;
 using System.Threading;
@@ -79,62 +78,67 @@ internal static class Compute {
         finally{Cipher.Zero(a);Cipher.Zero(b);Cipher.Zero(key);}
     }
 
-    [DllImport("kernel32.dll",SetLastError=true)]static extern IntPtr CreateJobObject(IntPtr a,string name);
-    [DllImport("kernel32.dll",SetLastError=true)]static extern bool SetInformationJobObject(IntPtr j,int type,IntPtr data,int n);
-    [DllImport("kernel32.dll",SetLastError=true)]static extern bool AssignProcessToJobObject(IntPtr j,IntPtr p);
-    [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);
-    static void Limit(IntPtr job){
-        IntPtr data=Marshal.AllocHGlobal(144);
-        try{
-            for(int i=0;i<144;i+=4)Marshal.WriteInt32(data,i,0);
-            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on x64. One process, end on last handle close.
-            Marshal.WriteInt32(data,16,0x2008);Marshal.WriteInt32(data,40,1);
-            if(!SetInformationJobObject(job,9,data,144))throw new System.ComponentModel.Win32Exception();
-            Marshal.WriteInt32(data,0,5);Marshal.WriteInt32(data,4,1000);
-            if(!SetInformationJobObject(job,15,data,8))throw new System.ComponentModel.Win32Exception();
-        }finally{Marshal.FreeHGlobal(data);}
-    }
-    public static byte[] Run(int backend,byte[] ctx,byte[] modulus,byte[] input,CancellationToken stop){
+    public static byte[] Run(int backend,byte[] ctx,byte[] modulus,byte[] input,CancellationToken stop,WorkLimits limits=null){
         Require(backend>=0&&backend<=3&&ctx.Length==32&&modulus.Length==384);
         CheckInput(input);stop.ThrowIfCancellationRequested();
-        IntPtr job=CreateJobObject(IntPtr.Zero,null);if(job==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();
-        try{
-            Limit(job);
-            using(var child=new Process()){
-                string path=Assembly.GetExecutingAssembly().Location;
+        // Legacy calls keep their 10% CPU cap. The explicit GPU buffers fit in 1 MiB.
+        using(var defaults=limits==null?new WorkLimits(10,4096,true,1):null)
+        using(var child=new Process()){
+            string path=Assembly.GetExecutingAssembly().Location;
 #if LAB
-                path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"JieSuan.exe");
+            path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"JieSuan.exe");
 #endif
-                var psi=new ProcessStartInfo(path,"--compute"){
-                    UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true
-                };
-                psi.EnvironmentVariables["CUDA_CACHE_DISABLE"]="1";
-                child.StartInfo=psi;
-                if(!child.Start())throw new IOException();
-                try{
-                    if(!AssignProcessToJobObject(job,child.Handle))throw new System.ComponentModel.Win32Exception();
-                    // The child blocks on a one-byte backend before seeing any workload.
-                    // One writer and one reader, in protocol order. No orphaned async copies
-                    // can outlive the input. Cancellation closes the child ends of both pipes.
-                    using(var budget=CancellationTokenSource.CreateLinkedTokenSource(stop)){
-                        budget.CancelAfter(35000);
-                        using(budget.Token.Register(delegate{try{if(!child.HasExited)child.Kill();}catch{}})){
-                            using(var stdin=child.StandardInput.BaseStream){
-                                Write(stdin,new byte[]{(byte)backend},ctx,modulus,input);
-                            }
-                            byte[] reply;
-                            using(var stdout=child.StandardOutput.BaseStream){
-                                reply=Read(stdout,StageRoot.FrameSize);
-                            }
-                            if(!child.WaitForExit(5000))throw new TimeoutException();
-                            stop.ThrowIfCancellationRequested();
-                            if(budget.IsCancellationRequested)throw new TimeoutException();
-                            if(child.ExitCode!=0)throw new InvalidOperationException("计算进程退出异常，清理未确认。");
-                            return reply;
-                        }
-                    }
-                }finally{if(!child.HasExited){child.Kill();child.WaitForExit(5000);}}
+            var psi=new ProcessStartInfo(path,"--compute"){
+                UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true
+            };
+            psi.EnvironmentVariables["CUDA_CACHE_DISABLE"]="1";
+            try{
+                if(limits!=null && limits.ConfigureWorker!=null)limits.ConfigureWorker(psi);
+                if(psi.FileName!=path||psi.Arguments!="--compute"||psi.UseShellExecute||
+                    !psi.RedirectStandardInput||!psi.RedirectStandardOutput||!psi.RedirectStandardError)
+                    throw new InvalidOperationException("计算进程或管道配置不符。");
+            }catch{
+                (limits??defaults).Stop("计算进程启动配置失败，未派发任务。");
+                throw;
             }
-        }finally{CloseHandle(job);}
+            child.StartInfo=psi;
+            limits=limits??defaults;
+            byte[] reply;
+            using(var budget=CancellationTokenSource.CreateLinkedTokenSource(stop,limits.SafetyStop)){
+                limits.Start(child,backend,stop);
+                try{
+                    budget.CancelAfter(35000);
+                    using(budget.Token.Register(()=>limits.Interrupt(child))){
+                        // Only the verified worker can receive the backend byte or any input.
+                        budget.Token.ThrowIfCancellationRequested();
+                        using(var stdin=child.StandardInput.BaseStream){
+                            Write(stdin,new byte[]{(byte)backend},ctx,modulus,input);
+                        }
+                        using(var stdout=child.StandardOutput.BaseStream){
+                            reply=Read(stdout,StageRoot.FrameSize);
+                        }
+                        if(!child.WaitForExit(5000))throw new TimeoutException();
+                        if(child.ExitCode!=0)throw new InvalidOperationException("计算进程退出异常，清理未确认。");
+                        budget.Token.ThrowIfCancellationRequested();
+                    }
+                }catch(Exception e){
+                    // A killed worker breaks the pipes. Preserve the cancellation cause.
+                    if(limits.Reason.Length!=0)throw new OperationCanceledException(limits.Reason,limits.SafetyStop);
+                    if(stop.IsCancellationRequested){
+                        limits.Stop("本轮计算已取消。");
+                        throw new OperationCanceledException(stop);
+                    }
+                    if(budget.IsCancellationRequested||e is TimeoutException){
+                        limits.Stop("等待计算进程超时。");
+                        throw new TimeoutException(limits.Reason,e);
+                    }
+                    limits.Stop("计算进程未正常返回，未确认清理。");
+                    throw;
+                }finally{limits.Finish(child);}
+            }
+            if(limits.Reason.Length!=0)throw new OperationCanceledException(limits.Reason,limits.SafetyStop);
+            stop.ThrowIfCancellationRequested();
+            return reply;
+        }
     }
 }

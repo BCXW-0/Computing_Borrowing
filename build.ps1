@@ -14,7 +14,8 @@ try {
     & $compiler @argsCommon /target:winexe /out:build\JieSuan.exe @sources
     if($LASTEXITCODE -ne 0){throw 'Application build failed.'}
     if($Test){
-        & $compiler @argsCommon /target:exe /define:LAB /main:Tests /out:build\Tests.exe @sources tests\Tests.cs
+        $checks=(Get-ChildItem -Path 'tests' -File -Filter '*.cs').FullName
+        & $compiler @argsCommon /target:exe /define:LAB /main:Tests /out:build\Tests.exe @sources @checks
         if($LASTEXITCODE -ne 0){throw 'Test build failed.'}
         $t=Join-Path (Resolve-Path -LiteralPath build) ('junction-test-'+[Guid]::NewGuid().ToString('N'))
         $target=New-Item -ItemType Directory -Path (Join-Path $t 'target') -Force

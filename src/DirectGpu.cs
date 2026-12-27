@@ -60,13 +60,22 @@ static class DirectGpu{
             Check(Method<Create>(dev,3)(dev,ref desc,IntPtr.Zero,out read));
             Buffer.BlockCopy(input,0,data,0,input.Length);
             try{
-                Method<Update>(ctx,48)(ctx,res,0,IntPtr.Zero,pin.AddrOfPinnedObject(),0,0);
-                Method<Bind>(ctx,68)(ctx,0,1,ref view,IntPtr.Zero);
-                Method<SetShader>(ctx,69)(ctx,shader,IntPtr.Zero,0);
-                Method<Dispatch>(ctx,41)(ctx,32,1,1);
-                Method<State>(ctx,110)(ctx);
-                ReadBack(ctx,res,read,data);
-                Buffer.BlockCopy(data,input.Length,output,0,output.Length);
+                // Four X rows per dispatch. Preserve the weights at their original
+                // offset and reuse the first four rows and first 64 result slots.
+                using(var pace=GpuPacing.Open()){
+                    for(int tile=0;tile<GpuPacing.Batches;tile++){
+                        pace.Before(tile);
+                        int bytes=GpuPacing.Rows*GpuPacing.RowBytes;
+                        Buffer.BlockCopy(input,tile*bytes,data,0,bytes);
+                        Method<Update>(ctx,48)(ctx,res,0,IntPtr.Zero,pin.AddrOfPinnedObject(),0,0);
+                        Method<Bind>(ctx,68)(ctx,0,1,ref view,IntPtr.Zero);
+                        Method<SetShader>(ctx,69)(ctx,shader,IntPtr.Zero,0);
+                        Method<Dispatch>(ctx,41)(ctx,1,1,1);
+                        Method<State>(ctx,110)(ctx);
+                        ReadBack(ctx,res,read,data);
+                        Buffer.BlockCopy(data,input.Length,output,tile*GpuPacing.TileBytes,GpuPacing.TileBytes);
+                    }
+                }
             }finally{
                 Method<State>(ctx,110)(ctx);
                 Cipher.Zero(data);

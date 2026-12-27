@@ -35,9 +35,20 @@ static class CudaGpu {
             Ok(cuMemAlloc_v2(out p,size));
             arg=Marshal.AllocHGlobal(8);Marshal.WriteInt64(arg,(long)p);
             Ok(cuMemcpyHtoD_v2(p,input,(UIntPtr)input.Length));
-            Ok(cuLaunchKernel(fn,32,1,1,64,1,1,0,IntPtr.Zero,new[]{arg},IntPtr.Zero));
-            Ok(cuCtxSynchronize());
-            Ok(cuMemcpyDtoH_v2(output,p+(ulong)input.Length,(UIntPtr)output.Length));
+            byte[] rows=new byte[GpuPacing.Rows*GpuPacing.RowBytes],part=new byte[GpuPacing.TileBytes];
+            try{
+                using(var pace=GpuPacing.Open()){
+                    for(int tile=0;tile<GpuPacing.Batches;tile++){
+                        pace.Before(tile);
+                        Buffer.BlockCopy(input,tile*rows.Length,rows,0,rows.Length);
+                        Ok(cuMemcpyHtoD_v2(p,rows,(UIntPtr)rows.Length));
+                        Ok(cuLaunchKernel(fn,1,1,1,64,1,1,0,IntPtr.Zero,new[]{arg},IntPtr.Zero));
+                        Ok(cuCtxSynchronize());
+                        Ok(cuMemcpyDtoH_v2(part,p+(ulong)input.Length,(UIntPtr)part.Length));
+                        Buffer.BlockCopy(part,0,output,tile*part.Length,part.Length);
+                    }
+                }
+            }finally{Cipher.Zero(rows);Cipher.Zero(part);}
         }finally{
             try{
                 if(p!=0){

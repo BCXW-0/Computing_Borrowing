@@ -162,6 +162,7 @@ class Tests {
             }
         }finally{Look.Scale=original;}
     }
+    static bool liveGpu;
     static void Desktop(){
         Control.CheckForIllegalCrossThreadCalls=true;
         using(var f=new Desk()){
@@ -170,16 +171,20 @@ class Tests {
             Application.DoEvents();
             f.ExerciseChanges();
             for(int i=0;i<4;i++)f.Preview(i,Path.Combine(dir,"screen"+i+".png"));
+            f.VerifyTools(dir);
             f.CheckWaiting(dir);
             f.Demo(0);
             var t=Stopwatch.StartNew();
             while(!f.Finished&&t.ElapsedMilliseconds<45000){Application.DoEvents();Thread.Sleep(10);}
             if(!f.Finished||!f.Complete||f.AuthorizedButtons)throw new Exception("Demo "+f.DebugStatus);
             f.Preview(1,Path.Combine(dir,"success.png"));
+            f.CheckProof(dir);
             f.Demo(0);f.StopDemo();t.Restart();
             while(!f.Finished&&t.ElapsedMilliseconds<15000){Application.DoEvents();Thread.Sleep(10);}
             if(!f.Finished||f.Complete||f.AuthorizedButtons||!f.DebugStatus.Contains("未取得完整清理确认"))throw new Exception("Cancel "+f.DebugStatus);
             f.Preview(1,Path.Combine(dir,"stop.png"));
+            if(liveGpu){f.ActiveGpu(dir,false);f.ActiveGpu(dir,true);}
+            Test("shortening the live session deadline",f.CheckExpired);
             f.Close();
         }
     }
@@ -215,6 +220,10 @@ class Tests {
                 Program.Setup();Layouts();Desktop();
                 Console.WriteLine("Desktop and layout tests passed");return 0;
             }
+            liveGpu=!args.Contains("--cpu");
+            Test("CPU, memory and GPU limits, cancellation and exit races",LimitChecks.Run);
+            Test("receipt evidence and authenticated application traffic",ReceiptChecks.Run);
+            Test("real process counters",MeterChecks.Run);
             Storage();
             Test("second page remains reachable, 110 unknown files preserved",ManyFiles);
             Test("unexpected exit closes only the test lease",ExitCheck);
@@ -264,6 +273,14 @@ internal sealed partial class Desk {
                 backend.SelectedIndex=3;
                 Preview(1,Path.Combine(folder,"small"+suffix+".png"));
                 backend.SelectedIndex=0;
+                Switch(4);Application.DoEvents();
+                ExpectUi(policy.Left>views[4].Right&&cpu.Right<views[4].Width&&
+                    ramChooser.Right<timeChooser.Left&&gpuChooser.Right<vramChooser.Left&&
+                    autoYield.Right<policy.Width&&giveWay.Bottom<policy.Height,"control layout");
+                Switch(6);
+                ExpectUi(views[6].Visible&&!progress.Visible&&!policy.Visible,"receipt layout");
+                Switch(5);
+                ExpectUi(views[5].Visible&&!views[6].Visible,"resource layout");
             }
         }
         Size=new Size(D(856),D(560));Application.DoEvents();

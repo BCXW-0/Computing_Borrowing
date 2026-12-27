@@ -9,15 +9,18 @@ internal sealed partial class Desk:Form {
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
     const int Rail=194,Pad=30;
-    readonly string[] titles={"借用算力","提供算力","检查残留","使用帮助"};
+    readonly string[] titles={"借用算力","提供算力","检查残留","使用帮助","算力控制","资源监控","清理回执"};
     readonly string[] subtitles={
         "创建一次性邀请，让另一台电脑帮你完成计算。",
         "输入邀请加入任务，或留空在本机试跑。每次共享都需要你亲自授权。",
         "只检查借算的暂存目录。逐项核验，未经你确认不会删除。",
-        "一次只运行一个任务。只与认识的人在可信的局域网内共享。"
+        "一次只运行一个任务。只与认识的人在可信的局域网内共享。",
+        "只控制本机提供的算力。调整即时应用，缩短时限按本轮已用时间计算。",
+        "本机借算客户端与计算进程合计。约每秒采样，空缺表示没有有效读数。",
+        "逐项核对当前或上一轮任务。回执仅保留在内存中，开始新任务后替换。"
     };
-    KeyButton[] nav=new KeyButton[4];
-    Card[] views=new Card[4];
+    KeyButton[] nav=new KeyButton[7];
+    Card[] views=new Card[7];
     Canvas bar,rail,body;
     Panel scroll;
     Label title,caption,summary;
@@ -26,7 +29,8 @@ internal sealed partial class Desk:Form {
     ProgressCard progress;
     Card activity;
     Journal history;
-    int lastPage;
+    int lastPage,returnPage,taskPage;
+    KeyButton resultsLink;
     bool ready;
     static int D(int n){return Look.D(n);}
     static void Place(Control c,int x,int y,int w,int h){c.SetBounds(D(x),D(y),D(w),D(h));}
@@ -59,17 +63,17 @@ internal sealed partial class Desk:Form {
         Look.Text(g,"借算",Look.F(24,true),Look.Ink,new Rectangle(D(75),D(21),D(96),D(48)));
         using(var line=new Pen(Look.Line)){
             g.DrawLine(line,r.Width-1,0,r.Width-1,r.Height);
-            g.DrawLine(line,D(22),D(254),D(171),D(254));
+            if(r.Height>=D(625))g.DrawLine(line,D(22),D(209),D(171),D(209));
             g.DrawLine(line,D(22),r.Height-D(66),D(171),r.Height-D(66));
         }
-        Look.Text(g,"工作台",Look.F(13),Look.Grey,new Rectangle(D(29),D(94),D(140),D(27)));
-        Look.Text(g,"本机管理",Look.F(13),Look.Grey,new Rectangle(D(29),D(270),D(140),D(27)));
-        Look.Text(g,"v2.1.1   技术预览版",Look.F(13),Look.Grey,new Rectangle(D(29),r.Height-D(52),D(153),D(35)));
+        if(r.Height>=D(625))Look.Text(g,"工作台",Look.F(13),Look.Grey,new Rectangle(D(29),D(80),D(140),D(27)));
+        if(r.Height>=D(625))Look.Text(g,"本机管理",Look.F(13),Look.Grey,new Rectangle(D(29),D(223),D(140),D(27)));
+        Look.Text(g,"v2.2.0   技术预览版",Look.F(13),Look.Grey,new Rectangle(D(29),r.Height-D(52),D(153),D(35)));
     }
     void BarPaint(Graphics g,Rectangle r){
         int end=r.Width-D(148),center=D(21);
         using(var p=new Pen(Look.C(0xd8e0ee)))g.DrawLine(p,end,center-D(8),end,center+D(8));
-        string status=run==null?"未共享":run.IsCancellationRequested?"正在停止":page==0?"借用中":isDemo?"本机试跑":"共享中";
+        string status=run==null?"未共享":run.IsCancellationRequested?"正在停止":taskPage==0?"借用中":isDemo?"本机试跑":"共享中";
         var fg=run==null?Look.Grey:run.IsCancellationRequested?Look.Amber:Look.Mint;
         int width=Look.Width(status,Look.F(13));
         Look.Text(g,status,Look.F(13),fg,new Rectangle(end-D(21)-width,0,width+D(3),D(42)));
@@ -105,16 +109,18 @@ internal sealed partial class Desk:Form {
         };
         rail=Add(this,new Canvas{BackColor=Look.White,Draw=Logo},0,0,Rail,732);
         EnableDrag(rail);
-        string[] symbols={"borrow","chip","shield","help"};int[] pos={128,180,305,611};
+        string[] symbols={"borrow","chip","shield","help","settings","pulse","log"};int[] pos={109,155,396,611,258,304,350};
         for(int i=0;i<nav.Length;i++){
             int n=i;
             nav[i]=Btn(rail,titles[i],symbols[i],15,pos[i],164,46,Style.Nav,15);
             nav[i].Click+=(s,e)=>Switch(n);
         }
-        var resultsLink=Btn(rail,"本机成果","folder",15,357,164,46,Style.Nav,15);
+        resultsLink=Btn(rail,"本机成果","folder",15,442,164,46,Style.Nav,15);
         resultsLink.External=true;resultsLink.AccessibleDescription="打开本机成果文件夹";
         resultsLink.Click+=(s,e)=>OpenResults();
-        resultsLink.TabIndex=3;nav[3].TabIndex=4;
+        int[] tabs={0,1,4,5,6,2,3};
+        for(int i=0;i<tabs.Length;i++)nav[tabs[i]].TabIndex=i;
+        resultsLink.TabIndex=6;nav[3].TabIndex=7;
         bar=Add(this,new Canvas{BackColor=Look.Base,Draw=BarPaint},Rail,0,910,43);EnableDrag(bar);
         var min=RightEdge(Btn(bar,"","min",772,0,46,40,Style.Chrome));
         expand=RightEdge(Btn(bar,"","max",818,0,46,40,Style.Chrome));
@@ -134,7 +140,7 @@ internal sealed partial class Desk:Form {
         quick.Click+=(s,e)=>{Switch(1);backend.SelectedIndex=0;lend.Focus();};
         helpExit=RightEdge(Btn(body,"返回","back",772,23,108,39));
         helpExit.Click+=(s,e)=>Switch(lastPage);
-        for(int i=0;i<4;i++)views[i]=Add(body,new Card(),Pad,92,510,380);
+        for(int i=0;i<views.Length;i++)views[i]=Add(body,new Card(),Pad,92,510,380);
         progress=Add(body,new ProgressCard(),560,92,320,380);
         progress.Set(Phase.Ready);
         activity=Add(body,new Card(),Pad,492,850,167);
@@ -154,7 +160,18 @@ internal sealed partial class Desk:Form {
         int w=ClientSize.Width-D(Rail),h=ClientSize.Height-D(43);
         grip.Location=new Point(ClientSize.Width-grip.Width,ClientSize.Height-grip.Height);
         grip.Visible=WindowState==FormWindowState.Normal;
-        rail.Height=ClientSize.Height;nav[3].Top=rail.Height-D(125);
+        rail.Height=ClientSize.Height;
+        bool small=rail.Height<D(625);
+        int[] order={0,1,4,5,6,2};
+        int row=Math.Min(D(44),(rail.Height-D(148))/8);
+        for(int i=0;i<order.Length;i++){
+            var b=nav[order[i]];
+            b.Top=small?D(75)+i*row:D((i<2?109:166)+i*46);
+            b.Height=small?row:D(44);
+        }
+        resultsLink.Top=small?D(75)+6*row:D(442);
+        nav[3].Top=small?D(75)+7*row:rail.Height-D(125);
+        nav[3].Height=resultsLink.Height=small?row:D(44);
         bar.Width=w;scroll.SetBounds(D(Rail),D(43),w,h);
         expand.Glyph=WindowState==FormWindowState.Maximized?"restore":"max";
         expand.AccessibleName=WindowState==FormWindowState.Maximized?"还原":"最大化";expand.Invalidate();
@@ -166,16 +183,21 @@ internal sealed partial class Desk:Form {
         if(useW>=minW)body.Left=Math.Max(0,(useW-width)/2);
         int right=Math.Max(D(286),Math.Min(D(370),(int)Math.Round(width*.35165)));
         int left=width-D(2*Pad+20)-right;
-        for(int i=0;i<views.Length;i++)views[i].Width=i<2?left:width-2*D(Pad);
-        progress.Left=width-D(Pad)-right;progress.Width=right;
+        for(int i=0;i<views.Length;i++)views[i].Width=i<2||i==4?left:width-2*D(Pad);
+        progress.Left=policy.Left=width-D(Pad)-right;progress.Width=policy.Width=right;
         activity.Width=width-2*D(Pad);activity.Height=body.Height-D(516);
         rail.Invalidate();bar.Invalidate();
     }
     protected override bool ProcessCmdKey(ref Message msg,Keys key){
         if(key==Keys.Escape&&run!=null){Cancel();return true;}
         if(key==Keys.F1&&run==null){Switch(3);return true;}
+        if(key==Keys.Escape&&page>=4){Switch(returnPage);return true;}
         if(key==Keys.Escape&&page==3){Switch(lastPage);return true;}
-        if(key==(Keys.Control|Keys.Tab)&&run==null){Switch((page+1)%4);return true;}
+        if(key==(Keys.Control|Keys.Tab)){
+            if(run==null)Switch((page+1)%7);
+            else Switch(page<4?4:page==6?taskPage:page+1);
+            return true;
+        }
         return base.ProcessCmdKey(ref msg,key);
     }
     protected override void WndProc(ref Message m){
