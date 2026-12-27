@@ -1,0 +1,10 @@
+/work/
+/build/
+/bin/
+/obj/
+__pycache__/
+*.user
+*.pdb
+*.jst
+*.jsr
+*.jsc
