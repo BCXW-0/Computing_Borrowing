@@ -2,9 +2,17 @@
 /build/
 /bin/
 /obj/
+/tools/Relay/bin/
+/tools/Relay/obj/
 __pycache__/
 *.user
 *.pdb
 *.jst
 *.jsr
 *.jsc
+*.cubin
+.venv/
+.env
+*.local.json
+/tools/SmartLink/benchmarks.json
+/tools/PeerLab/results.json

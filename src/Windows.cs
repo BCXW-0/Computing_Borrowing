@@ -25,7 +25,7 @@ internal static class Program {
     }
 }
 internal sealed partial class Desk {
-    string invitation,inputPath;
+    string invitation;
     int page,offset;
     bool quitting,isDemo;
     CancellationTokenSource run;
@@ -38,7 +38,7 @@ internal sealed partial class Desk {
 #endif
     public Desk(){
         SuspendLayout();
-        Text="借算 2.2.0";Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Text="借算 2.4.0 预览版";Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font=Look.F(14);ForeColor=Look.Ink;BackColor=Look.Base;AutoScaleMode=AutoScaleMode.None;
         FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.CenterScreen;
         var area=Screen.FromPoint(Cursor.Position).WorkingArea;
@@ -62,7 +62,7 @@ internal sealed partial class Desk {
             }catch{Log("无法检查暂存位置。请核对本机存储权限。");}
         };
         FormClosing+=(s,e)=>{if(run!=null){e.Cancel=true;quitting=true;Cancel();}};
-        FormClosed+=(s,e)=>clock.Dispose();
+        FormClosed+=(s,e)=>{clock.Dispose();ReleaseIdentity();};
     }
     void Scan(bool next=false){
         offset=next?checked(offset+100):0;more.Enabled=false;
@@ -107,9 +107,9 @@ internal sealed partial class Desk {
         }
         if(run==null&&index!=1){
             ResetConsent();
-            if(index<4||returnPage!=1)code.Clear();
+            if(index<4||returnPage!=1)ClearInvitation();
         }
-        title.Text=titles[index];caption.Text=subtitles[index];
+        title.Text=titles[index];UpdateCaption(index);
         quick.Visible=index==0;helpExit.Visible=index==3;progress.Visible=index<2;
         adjustLink.Visible=index==1;policy.Visible=index==4;toolsBack.Visible=index>=4;
         toolsBack.Text=returnPage==1?"返回提供端":"返回";
@@ -119,30 +119,41 @@ internal sealed partial class Desk {
         if(page==4||sharing)Adjust(false);
         RefreshReadouts();
     }
+    void ClearInvitation(){code.Clear();code.ClearUndo();}
     void ResetConsent(){lend.Checked=false;clean.Checked=false;RefreshButtons();}
     void RefreshButtons(){
         bool blank=code.TextLength==0,auth=run==null&&lend.Checked&&clean.Checked;
-        bool valid=false;
+        int count=blank?demoCount:0;
         paste.Text=blank?"粘贴":"清空";
+        singleDemo.Visible=manyDemo.Visible=blank;
+        singleDemo.Active=demoCount==1;manyDemo.Active=demoCount>1;
+        singleDemo.AccessibleDescription=singleDemo.Active?"已选中":"未选中";
+        manyDemo.AccessibleDescription=manyDemo.Active?"已选中":"未选中";
+        singleDemo.Invalidate();manyDemo.Invalidate();
+        inviteHint.Width=(blank?singleDemo.Left-D(6):backend.Right)-inviteHint.Left;
         if(blank){
-            inviteHint.Text=backend.SelectedIndex==0?"本机试跑使用内置样本，不连接其他电脑。":"将使用本机显卡试跑，可能短时影响前台应用。";
-            inviteHint.ForeColor=Look.Grey;
+            inviteHint.Text=backend.SelectedIndex==0?"内置样本，仅在本机计算":"显卡试跑可能影响前台应用";
+            inviteHint.ForeColor=backend.SelectedIndex==0?Look.Grey:Look.Amber;
         }else{
             try{
-                var ip=Session.Destination(code.Text);valid=true;
-                inviteHint.Text="发起端  "+ip+"    请核对地址后再授权。";
+                count=InviteCount(code.Text);
+                inviteHint.Text=relay==null?"发起端  "+Session.Destination(code.Text)+"   ·   "+count+" 批   ·   请核对后授权":
+                    "自建服务器   ·   "+count+" 批   ·   邀请指纹匹配，请核对后授权";
                 inviteHint.ForeColor=Look.Blue;
             }catch{
-                inviteHint.Text="邀请不完整或地址无效，请重新粘贴。";inviteHint.ForeColor=Look.Red;
+                inviteHint.Text=relay!=null&&!IdentityReady()?"临时身份已过期，请重新打开自建服务器设置。":"邀请无效，请核对连接方式、指纹和批数。";inviteHint.ForeColor=Look.Red;
             }
         }
+        lend.Text=count==0?"等待核对邀请和批数":"允许执行 "+count+" 批矩阵乘法与 ReLU，权重仅本轮缓存";
+        clean.Text=count==0?"等待核对本轮清理范围":"允许移除本轮新建的最多 "+count+" 份密文，清零并释放资源";
+        lend.Enabled=clean.Enabled=run==null&&count>0;
         if(!gpuAllowed&&backend.SelectedIndex!=0){
-            auth=false;inviteHint.Text="已禁用 GPU。请选择 CPU 或在「算力控制」中更改。";inviteHint.ForeColor=Look.Amber;
+            auth=false;inviteHint.Text="已禁用 GPU，请选择 CPU。";inviteHint.ForeColor=Look.Amber;
         }
         local.Visible=blank;join.Visible=!blank;
-        local.Enabled=auth&&blank;join.Enabled=auth&&valid;
-        local.Text=run!=null&&isDemo?"试跑中…":"本机试跑";
-        join.Text=run!=null&&page==1?"任务进行中…":"加入并计算";
+        local.Enabled=auth&&blank;join.Enabled=auth&&!blank&&count>0;
+        local.Text=run!=null&&isDemo?"试跑中…":demoCount==1?"本机试跑":"本机试跑 · "+demoCount+" 批";
+        join.Text=run!=null&&sharing?"任务进行中…":"加入并计算";
     }
     void UpdateInviteTime(){
         int seconds=Math.Max(0,180-(int)wait.Elapsed.TotalSeconds);
@@ -157,18 +168,19 @@ internal sealed partial class Desk {
                 clock.Stop();host.Text="已接入";summary.Text="正在验证连接";
             }else{
                 wait.Restart();clock.Start();UpdateInviteTime();copy.Focus();
-                summary.Text=address.SelectedIndex==0?"仅限本机，请复制邀请到另一个借算窗口":"邀请已创建，请复制并私下发给机主";
+                summary.Text=relay==null&&address.SelectedIndex==0?"仅限本机，请复制邀请到另一个借算窗口":"邀请已创建，请复制并私下发给机主";
             }
         });
     }
     void Busy(bool on){
         for(int n=0;n<nav.Length;n++)nav[n].Enabled=!on||n>=4||n==taskPage;
         instant.Visible=on&&sharing;instant.Enabled=on;
-        if(!on)caption.Text=subtitles[page];
-        foreach(Control c in new Control[]{lend,clean,host,select,address,code,backend,paste,quick})c.Enabled=!on;
+        if(!on)UpdateCaption(page);
+        serverButton.Enabled=!on;
+        foreach(Control c in new Control[]{host,select,restore,orderLink,address,code,backend,paste,quick,singleDemo,manyDemo})c.Enabled=!on;
         if(!on){
             clock.Stop();invitation=null;copy.Enabled=false;copy.Text="复制邀请";copy.Glyph="copy";
-            host.Text="创建邀请";host.Glyph="send";ResetConsent();code.Clear();
+            host.Text="创建邀请";host.Glyph="send";demoCount=1;ResetConsent();ClearInvitation();
         }else{
             progress.Role=isDemo?"本机试跑":taskPage==0?"借用":"提供";
             progress.Set(Phase.Connecting);
@@ -192,27 +204,53 @@ internal sealed partial class Desk {
             return Compute.Read(f,Compute.Input);
         }
     }
+    string Confirmation(string endpoint,int count){
+        return endpoint+"     ·     "+backend.Text+"     ·     "+count+" 批\n\n"+
+            "只计算内置矩阵乘法与 ReLU，权重仅在本轮缓存。\n"+
+            "完成或中止时，逐一移除本轮新建的最多 "+count+" 份密文，\n清零并释放受控资源。对方无权删除文件。\n\n"+
+            "最长 "+duration+" 秒"+(count>1?"，多批传输上限 "+networkLimit+" KiB/s":"")+"。\n"+
+            "确认认识这位发起人并允许本轮共享？";
+    }
     async void Start(bool provider,bool demo){
-        if(run!=null)return;
+        if(run!=null||page!=(provider?1:0))return;
         string invite=code.Text;
+        string[] inputs=provider?null:inputFiles;
+        int count=demo?demoCount:inputs==null?1:inputs.Length;
         int device=backend.SelectedIndex;
+        var server=demo?null:relay;
+        var identity=localIdentity;
+        if(server!=null){
+            if(!IdentityReady()){Log("本机身份已过期，请重新打开自建服务器设置并登记新指纹。");ResetConsent();return;}
+            if(!provider){
+                if(inputs==null)count=RelaySamples;
+                if(count<2){Log("自建服务器需要 2 至 100 批。请多选文件或恢复内置样本。");return;}
+            }
+        }
         if(provider){
             if(device!=0&&!gpuAllowed)return;
             if(!lend.Checked||!clean.Checked||demo!=(invite.Length==0))return;
             if(!demo){
-                IPAddress ip;
-                try{ip=Session.Destination(invite);}catch{Log("邀请格式或地址无效。");return;}
-                if(MessageBox.Show(this,"将连接 "+ip+"，只执行本轮内置计算。\n本轮结束或中止时移除本轮密文，并释放受控资源。\n确认认识这位发起人并允许本次共享？","核对发起端",
-                MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+                string endpoint;
+                try{
+                    count=InviteCount(invite);
+                    endpoint=server==null?"发起端  "+Session.Destination(invite):"自建服务器  "+server.Endpoint;
+                }
+                catch{ResetConsent();Log("邀请格式、地址或批数无效。");return;}
+                if(MessageBox.Show(this,Confirmation(endpoint,count),"核对本轮授权",
+                    MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes||
+                    code.Text!=invite||backend.SelectedIndex!=device||!lend.Checked||!clean.Checked||relay!=server){
+                    ResetConsent();return;
+                }
             }
         }
         var consent=new Consent(lend.Checked,clean.Checked);
-        var bind=IPAddress.Parse(address.Text.Split(' ')[0]);
-        string file=inputPath;
-        try{ArmRound(provider,demo,device);}
+        var bind=server==null?IPAddress.Parse(address.Text.Split(' ')[0]):null;
+        try{ArmRound(provider,demo,device,count);}
         catch{Log("无法启动资源保护，本轮未开始。");ResetConsent();return;}
+        roundInputs=inputs;
         CancellationToken ct=run.Token;
-        isDemo=demo;
+        var round=receipt;
+        var budget=limits;
         Action<Phase> report=step=>Ui(()=>{
             if(run==null||run.Token!=ct)return;
             progress.Advance(step);
@@ -225,32 +263,38 @@ internal sealed partial class Desk {
         if(provider){
             Adjust(false);
             Log("已设置本轮计算进程上限。CPU "+lastCpu+"%，提交内存 "+lastRam+" MiB，最长 "+duration+" 秒。");
+            if(count>1)Log("已授权 "+count+" 批。权重仅在本轮缓存，结束或中止时逐一清理本轮密文。");
         }
         bool success=false;
         string outcome="本轮未完成，请查看下方记录";
         try{
-            await Task.Run(delegate{
+            roundResults=await Task.Run(delegate{
                 if(demo){
                     using(var both=CancellationTokenSource.CreateLinkedTokenSource(ct)){
                         var pair=new TaskCompletionSource<string>();
-                        byte[] a=Compute.Sample();
-                        var owner=Task.Run(()=>Session.Host(IPAddress.Loopback,a,results,k=>{if(k!=null)pair.TrySetResult(k);},Log,both.Token,report,receipt));
+                        var owner=Task.Run(()=>HostInputs(IPAddress.Loopback,count,null,k=>{if(k!=null)pair.TrySetResult(k);},both.Token,report,round));
                         try{
                             if(Task.WaitAny(new Task[]{owner,pair.Task},20000)!=1){both.Cancel();owner.GetAwaiter().GetResult();throw new TimeoutException();}
-                            Session.Provide(pair.Task.Result,consent,device,Log,both.Token,null,receipt,limits);
-                            owner.GetAwaiter().GetResult();
-                        }finally{both.Cancel();try{owner.Wait();}catch{}Cipher.Zero(a);}
+                            Compute.Require(IPAddress.IsLoopback(Session.Destination(pair.Task.Result))&&Session.BatchCount(pair.Task.Result)==count);
+                            Session.Provide(pair.Task.Result,consent,device,Log,both.Token,null,round,budget);
+                            return owner.GetAwaiter().GetResult();
+                        }finally{both.Cancel();try{owner.Wait();}catch{}}
                     }
-                }else if(provider)Session.Provide(invite,consent,device,Log,ct,report,receipt,limits);
-                else{
-                    byte[] a=Input(file);
-                    try{Session.Host(bind,a,results,k=>OnInvite(k,ct),Log,ct,report,receipt);}
-                    finally{Cipher.Zero(a);}
                 }
+                if(server!=null){
+                    if(!provider)return Session.HostRelay(server,identity,count,i=>inputs==null?TrialInput(i):Input(inputs[i]),
+                        results,k=>OnInvite(k,ct),Log,ct,report,round);
+                    Session.ProvideRelay(server,identity,invite,consent,device,Log,ct,report,round,budget);
+                    return null;
+                }
+                if(!provider)return HostInputs(bind,count,inputs,k=>OnInvite(k,ct),ct,report,round);
+                Session.Provide(invite,consent,device,Log,ct,report,round,budget);
+                return null;
             });
             success=true;
             outcome=provider&&!demo?"本轮清理完成，已发送回执":"成果已保存，应用清理已确认";
         }catch(Exception ex){
+            if(!provider||demo)roundResults=round.SavedPaths;
             outcome=ct.IsCancellationRequested?"本轮已停止，未取得完整回执":"本轮未完成，请查看下方记录";
             Exception root=ex.GetBaseException();
             if(provider)Log("未取得完整清理确认。请在「检查残留」复核本轮文件。");
@@ -275,6 +319,7 @@ internal sealed partial class Desk {
                     else if(!String.IsNullOrEmpty(limits.Reason))outcome="触发资源保护，已停止本轮";
                     else if(sessionTime.Elapsed.TotalSeconds>=lastDuration-.05)outcome="达到共享时限，已停止本轮";
                 }
+                if(count>1&&!success)outcome="确认保存 "+round.Committed+"/"+count+" 批 · "+outcome;
                 summary.Text=outcome;summary.ForeColor=success?Look.Mint:Look.Amber;
                 EndRound(success);Busy(false);
                 if(quitting)Close();

@@ -213,11 +213,51 @@ class Tests {
             }
             if(args.Length==1&&args[0]=="--cuda"){
                 Test("CUDA 2048 outputs, encrypted loopback, GPU zero readback and release",()=>Pair(3));
+                Test("JS23 CUDA delayed link",()=>WanChecks.Exercise(3,3,false));
                 using(var r=new StageRoot())Ok(r.List().Length==0);
                 return 0;
             }
+            if(args.Contains("--bundle")){
+                Test("SSH batch packing",BundleChecks.Run);return 0;
+            }
+            if(args.Contains("--relay-portable")){
+                Program.Setup();Test("JS24 desktop with .NET 8 relay",()=>Desk.CheckRelayDesktop(true));return 0;
+            }
+            if(args.Contains("--relay-long")){
+                Test("JS24 100 batches",RelayChecks.LongRun);return 0;
+            }
+            if(args.Contains("--relay")){
+                Test("JS24 self-hosted relay",RelayChecks.Run);
+                Program.Setup();Test("JS24 desktop and standalone relay",Desk.CheckRelayDesktop);return 0;
+            }
+            if(args.Contains("--stream")||args.Contains("--wan")){
+                if(args.Contains("--stream")){
+                    Test("JS23 bounded protocol and receipt rejection",Session.BatchBoundaries);
+                    Test("JS23 bounded tensor codecs and worker",CodecChecks.Run);
+                    Test("JS23 pacing and adaptive windows",FlowChecks.Run);
+                    Test("JS23 TLS and interruptions",StreamChecks.Run);
+                }
+                Test("JS23 delayed loopback",WanChecks.Run);
+                if(args.Contains("--long"))Test("JS23 100 batches",()=>WanChecks.Exercise(0,100,true));
+                return 0;
+            }
+            if(args.Contains("--gpu-controls")){
+                Program.Setup();
+                Control.CheckForIllegalCrossThreadCalls=true;
+                using(var f=new Desk{ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Location=new Point(-5000,-5000)}){
+                    f.Show();Application.DoEvents();
+                    SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                    Test("GPU controls, return and proof",()=>f.ActiveGpu(dir,false));
+                    Test("GPU revocation and incomplete proof",()=>f.ActiveGpu(dir,true));
+                    f.Close();
+                }
+                return 0;
+            }
+            if(args.Contains("--ui23")){
+                Program.Setup();Test("JS23 desktop",StreamUiChecks.Run);return 0;
+            }
             if(args.Contains("--layout")){
-                Program.Setup();Layouts();Desktop();
+                Program.Setup();Layouts();Desktop();StreamUiChecks.Run();Desk.CheckRelayDesktop();
                 Console.WriteLine("Desktop and layout tests passed");return 0;
             }
             liveGpu=!args.Contains("--cpu");
@@ -243,6 +283,14 @@ class Tests {
                 Denied(()=>Session.RequireReceipt(new byte[]{0,1,1,0},1));Denied(()=>Session.RequireReceipt(new byte[]{1,0,1,1},1));
             });
             Test("TLS13 loopback CPU, 2048 verified values",()=>Pair(0));
+            Test("SSH batch packing",BundleChecks.Run);
+            Test("JS24 self-hosted relay",RelayChecks.Run);
+            Test("JS23 bounded protocol and receipt rejection",Session.BatchBoundaries);
+            Test("JS23 bounded tensor codecs and worker",CodecChecks.Run);
+            Test("JS23 pacing and adaptive windows",FlowChecks.Run);
+            Test("JS23 TLS and interruptions",StreamChecks.Run);
+            Test("JS23 delayed loopback",WanChecks.Run);
+            if(liveGpu)Test("JS23 delayed D3D11",()=>WanChecks.Exercise(1,3,false));
             if(!args.Contains("--cpu"))Test("TLS13 loopback D3D11, 2048 verified values",()=>Pair(1));
             Test("junction refused",()=>{
                 string path=Environment.GetEnvironmentVariable("JS_LAB_ALIAS");
@@ -252,6 +300,8 @@ class Tests {
             Program.Setup();
             Test("GUI scaling, keyboard navigation, consent and invalid invitation",Layouts);
             Test("GUI dual consent, change resets, run, stop and no reuse",Desktop);
+            Test("JS23 desktop partial save, mapping, live yielding and eight batches",StreamUiChecks.Run);
+            Test("JS24 desktop and standalone relay",Desk.CheckRelayDesktop);
             Test("no live encrypted file remains",()=>{using(var r=new StageRoot())Ok(r.List().Length==0);});
             Console.WriteLine("Checks passed: "+passed);return 0;
         }catch(Exception e){Console.Error.WriteLine(e.GetType().Name+" "+e.GetBaseException().Message+" "+e.StackTrace);return 1;}

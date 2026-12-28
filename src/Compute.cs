@@ -9,6 +9,8 @@ using System.Threading;
 
 internal static class Compute {
     public const int Input=4608*4,Output=2048*4;
+    const int PackedFlag=0x80,WrappedSize=384,NonceSize=12,TagSize=16;
+    const int FrameOverhead=WrappedSize+NonceSize+TagSize;
     public static void Require(bool ok){if(!ok)throw new InvalidDataException("任务格式或结果校验不符。");}
     public static byte[] Sample(){
         byte[] a=new byte[Input];
@@ -39,53 +41,112 @@ internal static class Compute {
         foreach(var b in parts)s.Write(b,0,b.Length);
         s.Flush();
     }
+    static void CheckFrameSize(int size){
+        Require(size>FrameOverhead&&size<=StageRoot.FrameSize);
+    }
+    // Only a packed worker pipe carries this little-endian length prefix.
+    internal static byte[] ReadPackedReply(Stream stdout){
+        int size=BitConverter.ToInt32(Read(stdout,4),0);
+        CheckFrameSize(size);
+        byte[] reply=Read(stdout,size);
+        try{Require(stdout.ReadByte()==-1);return reply;}
+        catch{Cipher.Zero(reply);throw;}
+    }
     public static byte[] Decrypt(RSACng privateKey,byte[] context,byte[] frame){
-        Require(frame.Length==StageRoot.FrameSize);
-        var key=privateKey.Decrypt(frame.Take(384).ToArray(),RSAEncryptionPadding.OaepSHA256);
-        var result=new byte[Output];
+        Require(frame!=null&&frame.Length==StageRoot.FrameSize);
+        return OpenFrame(privateKey,context,frame);
+    }
+    public static byte[] DecryptPacked(RSACng privateKey,byte[] context,byte[] frame){
+        Require(privateKey!=null&&context!=null&&context.Length==32&&frame!=null);
+        CheckFrameSize(frame.Length);
+        return OpenFrame(privateKey,context,frame);
+    }
+    static byte[] OpenFrame(RSACng privateKey,byte[] context,byte[] frame){
+        byte[] wrapped=null,nonce=null,body=null,tag=null,key=null,plain=null;
         try{
-            Cipher.Gcm(false,key,frame.Skip(384).Take(12).ToArray(),context,frame.Skip(396).Take(Output).ToArray(),result,frame.Skip(396+Output).ToArray());
-            return result;
-        }catch{Cipher.Zero(result);throw;}
-        finally{Cipher.Zero(key);}
+            try{
+                using(var s=new MemoryStream(frame,false)){
+                    wrapped=Read(s,WrappedSize);nonce=Read(s,NonceSize);
+                    body=Read(s,frame.Length-FrameOverhead);tag=Read(s,TagSize);
+                }
+                plain=new byte[body.Length];
+                key=privateKey.Decrypt(wrapped,RSAEncryptionPadding.OaepSHA256);
+                Cipher.Gcm(false,key,nonce,context,body,plain,tag);
+            }finally{
+                Cipher.Zero(key);Cipher.Zero(wrapped);Cipher.Zero(nonce);Cipher.Zero(body);Cipher.Zero(tag);
+            }
+            // Never parse unauthenticated bytes. A full block is already the result.
+            if(plain.Length<Output)return TensorCodec.Decode(plain,Output);
+            byte[] result=plain;plain=null;return result;
+        }finally{Cipher.Zero(plain);}
+    }
+    static void Calculate(int backend,byte[] a,byte[] b){
+        if(backend==0){
+            float[] temp=new float[2048];
+            try{
+                for(int i=0;i<2048;i++)temp[i]=Value(a,i);
+                Buffer.BlockCopy(temp,0,b,0,Output);
+            }finally{Array.Clear(temp,0,temp.Length);Require(temp.All(x=>x==0f));}
+        }else if(backend==3)CudaGpu.Execute(a,b);
+        else DirectGpu.ComputeOn(a,b,backend);
     }
     public static int Child(){
-        byte[] a=null,b=null,key=null;
+        byte[] wrapped=null,nonce=null,body=null,tag=null;
         try{
             var s=Console.OpenStandardInput();
-            int backend=s.ReadByte();Require(backend>=0&&backend<=3);
-            byte[] context=Read(s,32),modulus=Read(s,384);
-            a=Read(s,Input);CheckInput(a);
-            b=new byte[Output];
-            if(backend==0){
-                float[] temp=new float[2048];
-                try{
-                    for(int i=0;i<2048;i++)temp[i]=Value(a,i);
-                    Buffer.BlockCopy(temp,0,b,0,Output);
-                }finally{Array.Clear(temp,0,temp.Length);Require(temp.All(x=>x==0f));}
-            }else if(backend==3)CudaGpu.Execute(a,b);
-            else DirectGpu.ComputeOn(a,b,backend);
-            key=Cipher.Random(32);byte[] nonce=Cipher.Random(12),body=new byte[Output],tag=new byte[16],wrapped;
-            Cipher.Gcm(true,key,nonce,context,b,body,tag);
-            using(var pub=new RSACng()){
-                pub.ImportParameters(new RSAParameters{Modulus=modulus,Exponent=new byte[]{1,0,1}});
-                wrapped=pub.Encrypt(key,RSAEncryptionPadding.OaepSHA256);
+            int request=s.ReadByte();
+            Require(request>=0&&(request&~(PackedFlag|3))==0);
+            bool packed=(request&PackedFlag)!=0;
+            byte[] context=null,modulus=null,a=null,b=null,encoded=null,key=null;
+            try{
+                context=Read(s,32);modulus=Read(s,WrappedSize);
+                a=Read(s,Input);CheckInput(a);
+                if(packed)Require(s.ReadByte()==-1);
+                b=new byte[Output];
+                Calculate(request&3,a,b);
+                if(packed)encoded=TensorCodec.Encode(b);
+                key=new byte[32];nonce=new byte[NonceSize];
+                using(var rng=RandomNumberGenerator.Create()){
+                    rng.GetBytes(key);rng.GetBytes(nonce);
+                }
+                body=new byte[(encoded??b).Length];tag=new byte[TagSize];
+                Cipher.Gcm(true,key,nonce,context,encoded??b,body,tag);
+                using(var pub=new RSACng()){
+                    pub.ImportParameters(new RSAParameters{Modulus=modulus,Exponent=new byte[]{1,0,1}});
+                    wrapped=pub.Encrypt(key,RSAEncryptionPadding.OaepSHA256);
+                    Require(wrapped.Length==WrappedSize);
+                }
+            }finally{
+                // The child may publish ciphertext only after clearing all plaintext.
+                Cipher.Zero(key);Cipher.Zero(a);Cipher.Zero(b);Cipher.Zero(encoded);
+                Cipher.Zero(context);Cipher.Zero(modulus);
             }
-            Cipher.Zero(a);Cipher.Zero(b);Cipher.Zero(key);
-            Write(Console.OpenStandardOutput(),wrapped,nonce,body,tag);
+            var output=Console.OpenStandardOutput();
+            if(packed)Write(output,BitConverter.GetBytes(FrameOverhead+body.Length),wrapped,nonce,body,tag);
+            else Write(output,wrapped,nonce,body,tag);
             return 0;
+#if FILELAB
+        }catch(Exception e){return CudaGpu.ExitFor(e);}
+#else
         }catch{return 3;}
-        finally{Cipher.Zero(a);Cipher.Zero(b);Cipher.Zero(key);}
+#endif
+        finally{Cipher.Zero(wrapped);Cipher.Zero(nonce);Cipher.Zero(body);Cipher.Zero(tag);}
     }
 
     public static byte[] Run(int backend,byte[] ctx,byte[] modulus,byte[] input,CancellationToken stop,WorkLimits limits=null){
-        Require(backend>=0&&backend<=3&&ctx.Length==32&&modulus.Length==384);
+        return RunCore(backend,ctx,modulus,input,stop,limits,false);
+    }
+    public static byte[] RunPacked(int backend,byte[] ctx,byte[] modulus,byte[] input,CancellationToken stop,WorkLimits limits=null){
+        return RunCore(backend,ctx,modulus,input,stop,limits,true);
+    }
+    static byte[] RunCore(int backend,byte[] ctx,byte[] modulus,byte[] input,CancellationToken stop,WorkLimits limits,bool packed){
+        Require(backend>=0&&backend<=3&&ctx!=null&&ctx.Length==32&&modulus!=null&&modulus.Length==WrappedSize&&input!=null);
         CheckInput(input);stop.ThrowIfCancellationRequested();
         // Legacy calls keep their 10% CPU cap. The explicit GPU buffers fit in 1 MiB.
         using(var defaults=limits==null?new WorkLimits(10,4096,true,1):null)
         using(var child=new Process()){
             string path=Assembly.GetExecutingAssembly().Location;
-#if LAB
+#if LAB && !FILELAB
             path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"JieSuan.exe");
 #endif
             var psi=new ProcessStartInfo(path,"--compute"){
@@ -94,7 +155,7 @@ internal static class Compute {
             psi.EnvironmentVariables["CUDA_CACHE_DISABLE"]="1";
             try{
                 if(limits!=null && limits.ConfigureWorker!=null)limits.ConfigureWorker(psi);
-                if(psi.FileName!=path||psi.Arguments!="--compute"||psi.UseShellExecute||
+                if(psi.FileName!=path||psi.Arguments!="--compute"||psi.UseShellExecute||!psi.CreateNoWindow||
                     !psi.RedirectStandardInput||!psi.RedirectStandardOutput||!psi.RedirectStandardError)
                     throw new InvalidOperationException("计算进程或管道配置不符。");
             }catch{
@@ -103,42 +164,49 @@ internal static class Compute {
             }
             child.StartInfo=psi;
             limits=limits??defaults;
-            byte[] reply;
-            using(var budget=CancellationTokenSource.CreateLinkedTokenSource(stop,limits.SafetyStop)){
-                limits.Start(child,backend,stop);
-                try{
-                    budget.CancelAfter(35000);
-                    using(budget.Token.Register(()=>limits.Interrupt(child))){
-                        // Only the verified worker can receive the backend byte or any input.
-                        budget.Token.ThrowIfCancellationRequested();
-                        using(var stdin=child.StandardInput.BaseStream){
-                            Write(stdin,new byte[]{(byte)backend},ctx,modulus,input);
+            byte[] reply=null;
+            try{
+                using(var budget=CancellationTokenSource.CreateLinkedTokenSource(stop,limits.SafetyStop)){
+                    // Job policy sees only the actual backend. The mode bit is local to stdin.
+                    limits.Start(child,backend,stop);
+                    try{
+                        budget.CancelAfter(35000);
+                        using(budget.Token.Register(()=>limits.Interrupt(child))){
+                            budget.Token.ThrowIfCancellationRequested();
+                            using(var stdin=child.StandardInput.BaseStream){
+                                Write(stdin,new byte[]{(byte)(backend|(packed?PackedFlag:0))},ctx,modulus,input);
+                            }
+                            using(var stdout=child.StandardOutput.BaseStream){
+#if FILELAB
+                                try{reply=packed?ReadPackedReply(stdout):Read(stdout,StageRoot.FrameSize);}
+                                catch(EndOfStreamException){throw new CudaGpu.WorkerError(child,limits);}
+#else
+                                reply=packed?ReadPackedReply(stdout):Read(stdout,StageRoot.FrameSize);
+#endif
+                            }
+                            if(!child.WaitForExit(5000))throw new TimeoutException();
+                            if(child.ExitCode!=0)throw new InvalidOperationException("计算进程退出异常，清理未确认。");
+                            budget.Token.ThrowIfCancellationRequested();
                         }
-                        using(var stdout=child.StandardOutput.BaseStream){
-                            reply=Read(stdout,StageRoot.FrameSize);
+                    }catch(Exception e){
+                        // A killed worker breaks the pipes. Preserve the cancellation cause.
+                        if(limits.Reason.Length!=0)throw new OperationCanceledException(limits.Reason,limits.SafetyStop);
+                        if(stop.IsCancellationRequested){
+                            limits.Stop("本轮计算已取消。");
+                            throw new OperationCanceledException(stop);
                         }
-                        if(!child.WaitForExit(5000))throw new TimeoutException();
-                        if(child.ExitCode!=0)throw new InvalidOperationException("计算进程退出异常，清理未确认。");
-                        budget.Token.ThrowIfCancellationRequested();
-                    }
-                }catch(Exception e){
-                    // A killed worker breaks the pipes. Preserve the cancellation cause.
-                    if(limits.Reason.Length!=0)throw new OperationCanceledException(limits.Reason,limits.SafetyStop);
-                    if(stop.IsCancellationRequested){
-                        limits.Stop("本轮计算已取消。");
-                        throw new OperationCanceledException(stop);
-                    }
-                    if(budget.IsCancellationRequested||e is TimeoutException){
-                        limits.Stop("等待计算进程超时。");
-                        throw new TimeoutException(limits.Reason,e);
-                    }
-                    limits.Stop("计算进程未正常返回，未确认清理。");
-                    throw;
-                }finally{limits.Finish(child);}
-            }
-            if(limits.Reason.Length!=0)throw new OperationCanceledException(limits.Reason,limits.SafetyStop);
-            stop.ThrowIfCancellationRequested();
-            return reply;
+                        if(budget.IsCancellationRequested||e is TimeoutException){
+                            limits.Stop("等待计算进程超时。");
+                            throw new TimeoutException(limits.Reason,e);
+                        }
+                        limits.Stop("计算进程未正常返回，未确认清理。");
+                        throw;
+                    }finally{limits.Finish(child);}
+                }
+                if(limits.Reason.Length!=0)throw new OperationCanceledException(limits.Reason,limits.SafetyStop);
+                stop.ThrowIfCancellationRequested();
+                return reply;
+            }catch{Cipher.Zero(reply);throw;}
         }
     }
 }
