@@ -1,0 +1,94 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Folder,
+    [Parameter(Mandatory)][string]$ChannelDir,
+    [Parameter(Mandatory)][ValidateSet('Send','List','CPU','CUDA','Render','Logs','Finish')][string]$Action
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=(Get-Item -LiteralPath $Folder).FullName
+if($root -notmatch '\\work\\FileLab-[a-f0-9]{10}$'){throw 'Use the new FileLab build directory.'}
+$lar=Join-Path $ChannelDir 'Lar.exe'
+$remote='TEMP(Data transmission)'
+$requests=@(Get-ChildItem -LiteralPath $root -File -Filter 'JieSuan24-*.jsq')
+if($requests.Count -ne 1){throw 'Start Owner.exe --owner and wait for its request.'}
+$stem=$requests[0].BaseName
+if($stem -cnotmatch '^JieSuan24-[0-9A-F]{20}$' -or
+    $stem -cne ('JieSuan24-'+(Get-FileHash -LiteralPath $requests[0].FullName).Hash.Substring(0,20))){throw 'Request identity mismatch.'}
+if($Action -eq 'Finish'){
+    [IO.File]::Open((Join-Path $root 'finish.local'),'CreateNew','Write','None').Dispose()
+    return
+}
+function Test-JieSuanSession {
+    $state=@(& $lar status 2>&1)
+    if($LASTEXITCODE -ne 0 -or $state.Count -ne 1 -or $state[0] -cnotmatch '^OK ONLINE mTLS 1\.3 until (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)$'){
+        throw 'Channel unavailable. Stop without retry.'
+    }
+    $end=[DateTime]::ParseExact($Matches[1],'yyyy-MM-dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture)
+    if($end -le [DateTime]::Now){throw 'Channel expired.'}
+}
+function Write-JieSuanTransfer([string]$op,[string]$leaf,[string]$file,[int]$cap){
+    Test-JieSuanSession
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    if($op -eq 'put'){$response=@(& $lar put $leaf "$remote\$leaf" 2>&1)}
+    else{$response=@(& $lar get "$remote\$leaf" $leaf 2>&1)}
+    $watch.Stop()
+    if($LASTEXITCODE -ne 0 -or $response.Count -ne 1){throw "Unconfirmed $op. Do not resend without inspection."}
+    $item=Get-Item -LiteralPath $file
+    if($item.Length -gt $cap -or $item.Length -le 0 -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Invalid artifact.'}
+    $hash=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    if($response[0] -cne "OK $($item.Length) bytes SHA256 $hash"){throw 'Unconfirmed hash or length.'}
+    $record=[ordered]@{time=[datetimeoffset]::Now.ToString('o');op=$op;file=$leaf;bytes=$item.Length;ms=[math]::Round($watch.Elapsed.TotalMilliseconds,1);sha256=$hash}
+    $json=$record|ConvertTo-Json -Compress
+    Add-Content -LiteralPath (Join-Path $root 'transfers.jsonl') -Value $json -Encoding ascii
+    $json
+}
+Test-JieSuanSession
+$items=@(& $lar list $remote 2>&1)
+if($LASTEXITCODE -ne 0){throw 'Cannot verify remote directory.'}
+$entries=@($items|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.[a-z0-9.]+$')})
+if($Action -eq 'List'){$entries;return}
+if($Action -eq 'Send'){
+    if($entries.Count){throw 'A matching transfer exists. Check before retrying.'}
+    foreach($ext in 'jsq','exe'){
+        $leaf="$stem.$ext"
+        $source=if($ext -eq 'jsq'){$requests[0].FullName}else{Join-Path $root 'Provider.exe'}
+        $file=Join-Path (Join-Path $ChannelDir 'Outbox') $leaf
+        [IO.File]::Copy($source,$file,$false)
+        $lock=[IO.File]::Open($file,'Open','Read','Read')
+        try{
+            if((Get-FileHash -InputStream $lock).Hash -cne (Get-FileHash -LiteralPath $source).Hash){throw 'Changed file.'}
+            Write-JieSuanTransfer 'put' $leaf $file 524288
+        }finally{$lock.Dispose()}
+    }
+    return
+}
+$cap=@{CPU=40000;CUDA=40000;Render=581632;Logs=16384}[$Action]
+$pattern=@{CPU='cpu\.jsb';CUDA='cuda\.jsb';Render='render\.jri';Logs='r[0-9a-f]{12}\.jlg'}[$Action]
+$rows=@($entries|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.'+$pattern+'$')})
+if(!$rows.Count -or $rows.Count -gt 20 -or ($Action -ne 'Logs' -and $rows.Count -ne 1)){throw 'Return packet unavailable or ambiguous.'}
+foreach($row in $rows){
+    $columns=$row -split '\s+'
+    if([long]$columns[1] -gt $cap -or [long]$columns[1] -le 412){throw 'Unexpected length.'}
+    $leaf=$columns[2]
+    $dst=Join-Path $root $leaf
+    $file=Join-Path (Join-Path $ChannelDir 'Inbox') $leaf
+    if(!(Test-Path -LiteralPath $dst)){
+        Write-JieSuanTransfer 'get' $leaf $file $cap
+        [IO.File]::Copy($file,"$dst.partial",$false)
+        if((Get-FileHash -LiteralPath "$dst.partial").Hash -cne (Get-FileHash -LiteralPath $file).Hash){throw 'Readback mismatch.'}
+        [IO.File]::Move("$dst.partial",$dst)
+    }
+    if($Action -in 'Logs','Render'){
+        $plain=if($Action -eq 'Render'){'render.u16'}else{$leaf.Substring($stem.Length+1)+'.txt'}
+        $hash=(Get-FileHash -LiteralPath $dst).Hash
+        $proof='^RECEIVED '+[regex]::Escape($plain)+' bytes='+$columns[1]+' SHA256='+$hash+'$'
+        for($i=0;$i -lt 60;$i++){
+            $ok=@(Get-Content -LiteralPath (Join-Path $root 'owner.log')|Where-Object {$_ -cmatch $proof})
+            if($ok.Count -eq 1){break}
+            Start-Sleep -Milliseconds 200
+        }
+        if($ok.Count -ne 1){throw 'Private return not confirmed by the receiver.'}
+        Write-Output "Received and decrypted $plain"
+    }
+}
