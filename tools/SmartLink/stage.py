@@ -1,0 +1,54 @@
+"""Borrower-side integration API. Local only. Stage missing pre-approved blocks with the original AES-GCM format."""
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import time
+
+from model import Block, Plan, MIB, Budget, check, digest, directory, publish, read, single_writer
+from receipts import history
+
+
+def stage(state, outbox, weights, box, expires, now=time.time):
+    """Inputs are local approved paths and an application-owned AESGCM instance."""
+    with single_writer(state):
+        return _stage(state, outbox, weights, box, expires, now)
+
+
+def _stage(state, outbox, weights, box, expires, now):
+    tag, expected, rows, _ = history(state)
+    check(directory(outbox).name == tag and 0 < expires-now() <= 28800, "scope")
+    groups = json.loads((state/"blocks.json").read_text("utf8"))
+    run = secrets.token_hex(8)
+    missing = []
+    for group, (source, pinned) in zip(groups, weights, strict=True):
+        check(group["sha"] == pinned, "source identity")
+        if all(n in rows for n, _, _ in group["blocks"]):
+            continue
+        with source.open("rb") as f:
+            check(hashlib.file_digest(f, "sha256").hexdigest() == pinned, "source identity")
+            f.seek(0)
+            for name, size, sha in group["blocks"]:
+                if name in rows:
+                    f.seek(size, 1)
+                    continue
+                check(now() < expires and not any((state/n).exists() for n in
+                      ("STOP_LINK", "ended.json", "STOP_HYBRID", "HOLD")), "stopped")
+                raw = f.read(size)
+                check(len(raw) == size and digest(raw) == sha, "source hash")
+                path = outbox / name
+                aad = name.encode("ascii")
+                if not os.path.lexists(path):
+                    check(shutil.disk_usage(outbox).free > 3*1024*MIB+size, "disk")
+                    nonce = os.urandom(12)
+                    publish(outbox, name, nonce+box.encrypt(nonce, raw, aad))
+                data = read(path, size+28, size+28)
+                check(box.decrypt(data[:12], data[12:], aad) == raw, "seal")
+                missing.append(Block(name, len(data), digest(data)))
+            check(not f.read(1), "length")
+    if not missing:
+        return None
+    plan = Plan(tag, run, expires, tuple(missing))
+    publish(state, plan.leaf("manifest"), plan.data(), Budget(plan, state).left)
+    return plan
