@@ -35,11 +35,24 @@ internal sealed class GpuPacing:IDisposable {
         }catch{Dispose();throw;}
     }
     internal static GpuPacing Open(){return new GpuPacing(Environment.GetEnvironmentVariable(Key));}
+#if FILELAB
+    readonly LoadGate load=new LoadGate();
+    internal void Stop(){view.Write(0,-1);}
+    void Check(){if(view!=null&&view.ReadInt32(0)<0)throw new OperationCanceledException();}
+#endif
     internal void Before(int batch){
+#if FILELAB
+        Check();
+        if(view!=null&&view.ReadInt32(0)>0)load.Before(Check);
+        Check();
+#endif
         if(batch==0||view==null)return;
         var sw=Stopwatch.StartNew();
         for(;;){
             int delay=view.ReadInt32(0);
+#if FILELAB
+            Check();
+#endif
             if(delay<0||delay>200)throw new InvalidOperationException();
             int left=delay-(int)sw.ElapsedMilliseconds;
             if(left<=0)return;

@@ -9,6 +9,7 @@ using System.Threading;
 internal sealed class ResourceSample {
     internal double? Cpu, WorkingMiB, Gpu, VramMiB; // client + current direct child
     internal double? SystemCpu, SystemGpu;         // whole machine, for yielding only
+    internal double? WindowsEngine;               // PDH peak across all adapters, excludes NVML
 }
 
 internal sealed class ResourceMeter : IDisposable {
@@ -217,6 +218,7 @@ internal sealed class ResourceMeter : IDisposable {
             if(ready&&recent){
                 engines.Clear();
                 double? idle=Values(systemEngine,null,false);
+                result.WindowsEngine=Peak(idle);
                 result.SystemGpu=Peak(result.SystemGpu??idle);
             }
         }

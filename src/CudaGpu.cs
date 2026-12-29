@@ -2,7 +2,7 @@ using System;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
-static class CudaGpu {
+static partial class CudaGpu {
     const string Dll="nvcuda.dll";
     [DllImport(Dll)]static extern int cuInit(int flags);
     [DllImport(Dll)]static extern int cuDeviceGet(out int d,int ordinal);
@@ -18,7 +18,14 @@ static class CudaGpu {
     [DllImport(Dll)]static extern int cuMemcpyHtoD_v2(ulong p,byte[] a,UIntPtr size);
     [DllImport(Dll)]static extern int cuMemcpyDtoH_v2([Out]byte[] a,ulong p,UIntPtr size);
     [DllImport(Dll)]static extern int cuLaunchKernel(IntPtr fn,uint gx,uint gy,uint gz,uint bx,uint by,uint bz,uint shared,IntPtr stream,IntPtr[] args,IntPtr extra);
+#if FILELAB
+    static void Ok(int code,[System.Runtime.CompilerServices.CallerLineNumber] int line=0,
+        [System.Runtime.CompilerServices.CallerMemberName] string origin=""){
+        if(code!=0)throw new DriverError(code,line,origin=="Execute"?1:origin=="Render"?2:3);
+    }
+#else
     static void Ok(int code){if(code!=0)throw new InvalidOperationException("CUDA status "+code);}
+#endif
     internal static void Execute(byte[] input,byte[] output){
         IntPtr ctx=IntPtr.Zero,m=IntPtr.Zero,fn,arg=IntPtr.Zero;
         ulong p=0;int device;
@@ -26,11 +33,15 @@ static class CudaGpu {
         UIntPtr size=(UIntPtr)zeros.Length;
         Ok(cuInit(0));Ok(cuDeviceGet(out device,0));Ok(cuCtxCreate_v2(out ctx,4,device));
         try{
+#if FILELAB
+            LoadBuiltIn(device,out m);
+#else
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("layer.ptx")){
                 byte[] asm=new byte[stream.Length+1];
                 Compute.Require(stream.Read(asm,0,(int)stream.Length)==stream.Length);
                 Ok(cuModuleLoadData(out m,asm));
             }
+#endif
             Ok(cuModuleGetFunction(out fn,m,"layer"));
             Ok(cuMemAlloc_v2(out p,size));
             arg=Marshal.AllocHGlobal(8);Marshal.WriteInt64(arg,(long)p);

@@ -19,6 +19,37 @@ internal sealed class Receipt {
     bool removed,closeFailed,abortedClose,sent,received,invalid;
     bool finished,success;
     long sentBytes,receivedBytes;
+    readonly TransferFlow flow=new TransferFlow();
+    internal TransferFlow Flow {get{return flow;}}
+    int total=1,committed,checkedWorkers,removedFiles,stagedFiles;
+    readonly System.Collections.Generic.List<string> localResults=new System.Collections.Generic.List<string>();
+    internal string[] SavedPaths {get{lock(gate)return localResults.ToArray();}}
+    internal int Committed {get{lock(gate)return committed;}}
+    internal bool LocalDemo {get{return demo;}}
+    internal void Batches(bool providing,int count){
+        lock(gate){
+            if(finished||providing!=provider&&!demo)return;
+            total=count;
+        }
+    }
+    internal void ResourceCounts(int workers,int removedCount,int created){
+        lock(gate){
+            if(finished||(!provider&&!demo))return;
+            checkedWorkers=workers;removedFiles=removedCount;stagedFiles=created;
+        }
+    }
+    internal void CommitBatch(bool providing,int number,string localPath=null){
+        lock(gate){
+            if(finished||providing!=provider)return;
+            if(!paired||number!=committed+1||number>total)throw new InvalidDataException();
+            if(!providing){
+                if(String.IsNullOrEmpty(localPath))throw new InvalidDataException();
+                localResults.Add(localPath);
+            }
+            committed=number;
+            saved=committed==total;
+        }
+    }
 
     internal Receipt(bool provider,bool demo,int backend){
         this.provider=provider&&!demo;
@@ -36,7 +67,7 @@ internal sealed class Receipt {
     }
     internal void Saved(bool providing){
         lock(gate){
-            if(!finished&&providing==provider&&paired)saved=true;
+            if(!finished&&providing==provider&&paired&&total==1){saved=true;committed=1;}
         }
     }
     // Run returns only after a zero exit code, including the child's buffer
@@ -83,7 +114,7 @@ internal sealed class Receipt {
     ReceiptItem Cleanup(string name,bool local,string detail){
         if(local)return new ReceiptItem(name,"本机核验",detail,1);
         if(!provider&&!demo&&received)return new ReceiptItem(name,"对方报告",detail,1);
-        if(workerFailed)return new ReceiptItem(name,"未确认","计算中断，未取得完整的进程退出与清理证据。",2);
+        if(workerFailed)return new ReceiptItem(name,"未确认",(total>1?"已核验 "+checkedWorkers+"/"+total+" 批。":"")+"未取得完整的进程退出与清理证据。",2);
         return Pending(name,provider||demo?"尚无本机核验结果。":"尚无提供端的有效清理回执。");
     }
     ReceiptItem Gpu(){
@@ -97,7 +128,8 @@ internal sealed class Receipt {
         if(closeFailed)return new ReceiptItem(name,"复查异常",removed?
             "首次复查异常，随后复查时暂存路径已不存在。":"暂存路径未确认移除，请检查残留。",2);
         if((provider||demo)&&!removed)return Pending(name,"尚未完成暂存文件关闭和路径复查。");
-        return Cleanup(name,removed,abortedClose?"中止后已关闭暂存文件，复查时路径不存在。":"已关闭本轮暂存文件并复查路径不存在。");
+        string count=total>1?(provider||demo?removedFiles+"/"+stagedFiles:total+"/"+total)+" 份。":"";
+        return Cleanup(name,removed,count+(abortedClose?"中止后已关闭暂存文件，复查时路径不存在。":"已关闭本轮暂存文件并复查路径不存在。"));
     }
     ReceiptItem Delivery(){
         string name=provider?"回执发送":"回执接收";
@@ -109,12 +141,13 @@ internal sealed class Receipt {
     }
     internal ReceiptItem[] Rows(){
         lock(gate){
+            string progress=total>1?committed+"/"+total+" 批。":"";
             return new[]{
                 paired?new ReceiptItem("配对","本机核验",provider?"已核验证书指纹并收到本轮输入。":"已核验一次性凭据和计算后端编号。",1)
                       :Pending("配对","尚未完成 TLS 配对。"),
-                saved?(provider?new ReceiptItem("发起端成果保存","对方报告","已核对保存确认的会话和密文摘要。",1)
-                               :new ReceiptItem("发起端成果保存","本机核验","成果已校验、保存并重读一致。",1))
-                     :Pending("发起端成果保存",provider?"尚无有效保存确认。":"尚未完成保存和重读核验。"),
+                saved?(provider?new ReceiptItem("发起端成果保存","对方报告",progress+"已核对保存确认的会话和密文摘要。",1)
+                               :new ReceiptItem("发起端成果保存","本机核验",progress+"成果已校验、保存并重读一致。",1))
+                     :Pending("发起端成果保存",progress+(provider?"尚未收到全部保存确认。":"尚未完成全部保存和重读核验。")),
                 Cleanup("计算进程退出",workerExited,"计算进程已正常退出，退出码为零。"),
                 Cleanup("受控内存清零",inputCleared,"提供端受控输入、输出和临时密钥已清零复核。"),
                 Gpu(),Stage(),Delivery()

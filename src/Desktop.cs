@@ -11,11 +11,11 @@ internal sealed partial class Desk:Form {
     const int Rail=194,Pad=30;
     readonly string[] titles={"借用算力","提供算力","检查残留","使用帮助","算力控制","资源监控","清理回执"};
     readonly string[] subtitles={
-        "创建一次性邀请，让另一台电脑帮你完成计算。",
-        "输入邀请加入任务，或留空在本机试跑。每次共享都需要你亲自授权。",
+        "每个 .jst 文件独立计算一批。邀请仅限本轮使用。",
+        "输入邀请加入任务，或留空试跑。每轮都需你亲自授权。",
         "只检查借算的暂存目录。逐项核验，未经你确认不会删除。",
-        "一次只运行一个任务。只与认识的人在可信的局域网内共享。",
-        "只控制本机提供的算力。调整即时应用，缩短时限按本轮已用时间计算。",
+        "一次只运行一个任务。请通过可信渠道核对双方身份。",
+        "限额即时生效。缩短时限会扣除本轮已用时间。",
         "本机借算客户端与计算进程合计。约每秒采样，空缺表示没有有效读数。",
         "逐项核对当前或上一轮任务。回执仅保留在内存中，开始新任务后替换。"
     };
@@ -68,7 +68,7 @@ internal sealed partial class Desk:Form {
         }
         if(r.Height>=D(625))Look.Text(g,"工作台",Look.F(13),Look.Grey,new Rectangle(D(29),D(80),D(140),D(27)));
         if(r.Height>=D(625))Look.Text(g,"本机管理",Look.F(13),Look.Grey,new Rectangle(D(29),D(223),D(140),D(27)));
-        Look.Text(g,"v2.2.0   技术预览版",Look.F(13),Look.Grey,new Rectangle(D(29),r.Height-D(52),D(153),D(35)));
+        Look.Text(g,"v2.4.0   技术预览版",Look.F(13),Look.Grey,new Rectangle(D(29),r.Height-D(52),D(153),D(35)));
     }
     void BarPaint(Graphics g,Rectangle r){
         int end=r.Width-D(148),center=D(21);
@@ -135,9 +135,11 @@ internal sealed partial class Desk:Form {
         body=Add(scroll,new Canvas{BackColor=Look.Base},0,0,910,689);
         title=L(body,"",Pad,4,300,42,27,true);
         caption=Stretch(L(body,"",Pad+1,49,672,26,14,false,Look.Grey));
+        serverButton=RightEdge(Btn(body,"自建服务器","globe",576,23,162,39,Style.Border,14));
+        serverButton.Click+=(s,e)=>EditServer();
         quick=RightEdge(Btn(body,"本机试跑","play",758,23,122,39,Style.Border,14));
         quick.AccessibleDescription="转到提供算力页，授权后在本机试跑";
-        quick.Click+=(s,e)=>{Switch(1);backend.SelectedIndex=0;lend.Focus();};
+        quick.Click+=(s,e)=>{Switch(1);backend.SelectedIndex=0;ChooseDemo(1);lend.Focus();};
         helpExit=RightEdge(Btn(body,"返回","back",772,23,108,39));
         helpExit.Click+=(s,e)=>Switch(lastPage);
         for(int i=0;i<views.Length;i++)views[i]=Add(body,new Card(),Pad,92,510,380);

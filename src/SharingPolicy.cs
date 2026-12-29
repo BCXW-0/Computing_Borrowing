@@ -14,11 +14,13 @@ internal sealed class Courtesy {
     [StructLayout(LayoutKind.Sequential)] struct Bounds {public int left,top,right,bottom;}
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Bounds rect);
     internal readonly int Cpu,Gap;
+    internal readonly bool YieldNow;
     internal readonly string Reason;
     internal Courtesy(int cpu,int gap,bool forced,bool auto,bool onBattery,bool otherInput,bool busy){
         Reason=forced?"机主已开启让行":!auto?"按手动设置运行":onBattery?"电池供电，已让行":
             busy?"系统繁忙，已让行":otherInput?"前台优先，已让行":"按设定上限运行";
         bool reduce=auto&&(onBattery||otherInput||busy);
+        YieldNow=forced||reduce;
         Cpu=forced?1:reduce?Math.Min(3,cpu):cpu;
         Gap=forced?200:reduce?Math.Max(120,gap):gap;
     }
@@ -61,12 +63,14 @@ internal sealed partial class Desk {
         return new Courtesy(cpu.Percent,gaps[gpuChooser.SelectedIndex],forced,autoYield.Checked,
             battery,Courtesy.OtherInput(Handle),busyUntil>elapsed.ElapsedMilliseconds);
     }
-    void ArmRound(bool provider,bool demo,int device){
+    void ArmRound(bool provider,bool demo,int device,int count=1){
         stopReason=null;lastDuration=0;
         activeDevice=device;sharing=provider;
+        var round=new Receipt(provider,demo,device);
         try{
             if(provider){
                 var policyNow=CurrentPolicy();
+                round.Flow.Configure(networkLimit,policyNow.YieldNow);
                 lastCpu=policyNow.Cpu;lastRam=memory;lastVideo=videoBudget;lastGap=policyNow.Gap;
                 limits=new WorkLimits(lastCpu,lastRam,gpuAllowed,lastVideo);
                 if(device!=0){
@@ -82,9 +86,10 @@ internal sealed partial class Desk {
         }
         isDemo=demo;taskPage=page;
         roleName=demo?"本机试跑":provider?"提供算力":"借用算力";
-        receipt=new Receipt(provider,demo,device);
+        receipt=round;roundCount=count;roundInputs=roundResults=null;
         detailsLink.Enabled=true;
         sessionTime.Restart();peakCommit=0;
+        // Preserve the pre-existing total wall-clock cap, including invitation wait.
         lastDuration=provider?duration:240;run.CancelAfter(lastDuration*1000);
         ResetTraffic();RefreshReadouts();
     }
@@ -97,7 +102,7 @@ internal sealed partial class Desk {
         }
         if(pacing!=null){pacing.Dispose();pacing=null;}
         run.Dispose();run=null;sharing=false;
-        FinishTraffic();RefreshReadouts();
+        FinishTraffic();RefreshNetworkLimit();RefreshReadouts();
     }
     void GuardStop(string why){
         if(run==null||run.IsCancellationRequested)return;
@@ -112,6 +117,9 @@ internal sealed partial class Desk {
             if(left<=0){GuardStop("达到共享时限，已停止本轮。");return;}
             if(lastDuration!=duration){lastDuration=duration;run.CancelAfter((int)left);}
             if(activeDevice!=0&&!gpuAllowed){GuardStop("机主已关闭 GPU，停止本轮。");return;}
+            // Configure is idempotent. A yield transition matters even if the
+            // current CPU and GPU limits already meet the courtesy ceilings.
+            receipt.Flow.Configure(networkLimit,rule.YieldNow);
             if(lastCpu!=rule.Cpu||lastRam!=memory||lastVideo!=videoBudget||lastGap!=rule.Gap){
                 try{
                     if(pacing!=null)pacing.Set(rule.Gap);
@@ -129,6 +137,7 @@ internal sealed partial class Desk {
         reasonText.Text=rule.Reason+(verified?" · 已回读限额":"");
         policyText.Text="CPU ≤ "+rule.Cpu+"%    ·    "+(gpuAllowed?"GPU 间隔 "+rule.Gap+" ms":"GPU 已禁用");
         remainingTime.Text=sharing?"本轮剩余 "+seconds+" 秒   ·   "+memory+" MiB":"每轮最多 "+seconds+" 秒   ·   "+memory+" MiB";
+        RefreshNetworkLimit();
         if(page==1&&run!=null&&sharing)caption.Text=rule.Reason+"。CPU ≤ "+rule.Cpu+"%"+
             (activeDevice!=0?"   ·   GPU 间隔 "+rule.Gap+" ms":"")+"   ·   剩余 "+seconds+" 秒";
     }
@@ -145,6 +154,8 @@ internal sealed partial class Desk {
     }
     void TickPolicy(){
         if(sharing||page==4)Adjust(false);
+        if(run!=null&&roundCount>1&&receipt.Flow.Active&&!run.IsCancellationRequested&&!progress.Saved)
+            summary.Text="确认保存 "+receipt.Committed+"/"+roundCount+" 批   ·   计算与传输中";
         if(page==6&&run!=null)views[6].Invalidate();
         if(page==5&&run!=null)views[5].Invalidate();
         if(sampling||elapsed.ElapsedMilliseconds-startedSample<1000)return;

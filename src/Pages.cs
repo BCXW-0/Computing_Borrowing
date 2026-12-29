@@ -10,8 +10,8 @@ internal sealed partial class Desk {
     Choice address,backend;
     TextBox code;
     ConsentCheck lend,clean;
-    KeyButton host,join,local,copy,select,scan,recover,more,paste;
-    Label inputName,inputSize,remaining,scope,consentHint,inviteHint,empty;
+    KeyButton host,join,local,copy,select,scan,recover,more,paste,restore,orderLink,singleDemo,manyDemo;
+    Label inputName,inputSize,remaining,scope,consentHint,inviteHint,empty,networkHint;
     ListBox files;
     void HostPage(){
         var p=views[0];CardTitle(p,"settings","任务设置");
@@ -27,36 +27,31 @@ internal sealed partial class Desk {
                 address.Items.Add(x+"    局域网");
         }catch{}
         scope=Stretch(L(p,"",24,149,462,24,13,false,Look.Grey));
-        address.SelectedIndexChanged+=(s,e)=>scope.Text=address.SelectedIndex==0?
-            "仅限本机连接。跨设备时，请选择局域网地址。":"确认对方能访问此地址。请私下发送邀请。";
+        serverAddress=Stretch(L(p,"",24,99,462,46,15,true,Look.Blue));
+        serverAddress.BackColor=Look.Soft;
+        address.SelectedIndexChanged+=(s,e)=>UpdateConnection();
+
         address.SelectedIndex=0;
-        L(p,"输入数据",24,185,152,24,14,true);
+        L(p,"输入数据",24,181,99,30,14,true);
+        orderLink=RightEdge(Btn(p,"查看顺序","log",269,181,100,30,Style.Link,13));
+        restore=RightEdge(Btn(p,"恢复内置样本","back",369,181,117,30,Style.Link,13));
+        orderLink.Click+=(s,e)=>ShowBatchList(inputFiles,null);
+        restore.Click+=(s,e)=>SetInputs(null);
         var row=Stretch(Add(p,new Card{Radius=9,BackColor=Look.Soft,Stroke=Look.Line},24,217,462,71));
         row.Draw=(g,r)=>{
             Look.Box(g,new Rectangle(D(14),D(15),D(40),D(40)),Look.C(0xe5edff),9);
             Look.Icon(g,"data",D(23),D(24),D(22),Look.Blue);
         };
-        inputName=Stretch(L(row,"内置样本",67,10,256,25,14,true));
-        inputSize=Stretch(L(row,"18 KiB   ·   矩阵乘法 + ReLU",67,35,257,24,13,false,Look.Grey));
+        inputName=Stretch(L(row,"",67,10,264,25,14,true));
+        inputSize=Stretch(L(row,"",67,35,264,24,13,false,Look.Grey));
         select=RightEdge(Btn(row,"选择文件","folder",340,17,108,37,Style.Border,13));
         select.Click+=(s,e)=>{
-            if(inputPath!=null){
-                inputPath=null;select.Text="选择文件";select.Glyph="folder";inputName.Text="内置样本";
-                inputSize.Text="18 KiB   ·   矩阵乘法 + ReLU";return;
-            }
-            using(var dlg=new OpenFileDialog{Filter="借算张量 (*.jst)|*.jst",Multiselect=false,RestoreDirectory=true}){
-                if(dlg.ShowDialog(this)!=DialogResult.OK)return;
-                long length;
-                try{length=new FileInfo(dlg.FileName).Length;}
-                catch{Log("无法读取所选文件，请检查文件位置和权限。");return;}
-                if(length!=Compute.Input){
-                    Log("文件大小不符，请选择 18 KiB 的 .jst 文件。");return;
-                }
-                inputPath=dlg.FileName;inputName.Text=dlg.SafeFileName;
-                inputSize.Text="本地张量   ·   发送前核验";
-                select.Text="恢复样本";select.Glyph="back";
+            using(var dlg=new OpenFileDialog{Title="选择 1 至 100 个张量 · 按文件名升序计算",
+                Filter="借算张量 (*.jst)|*.jst",Multiselect=true,RestoreDirectory=true}){
+                if(dlg.ShowDialog(this)==DialogResult.OK)SetInputs(dlg.FileNames);
             }
         };
+        SetInputs(null);
         host=Stretch(Btn(p,"创建邀请","send",24,310,291,46,Style.Main,15));host.Click+=(s,e)=>Start(false,false);
         copy=RightEdge(Btn(p,"复制邀请","copy",327,310,159,46));copy.Enabled=false;
         copy.Click+=(s,e)=>{
@@ -68,41 +63,45 @@ internal sealed partial class Desk {
                 obj.SetData("CanUploadToCloudClipboard",new MemoryStream(new byte[4]));
                 Clipboard.SetDataObject(obj,true);
                 copy.Text="已复制";copy.Glyph="check";
-                Log(address.SelectedIndex==0?"邀请已复制。请在这台电脑上另开借算，选择「提供算力」并粘贴。":"已复制一次性邀请，请私下发给机主。");
+                Log(relay==null&&address.SelectedIndex==0?"邀请已复制。请在这台电脑上另开借算，选择「提供算力」并粘贴。":"已复制一次性邀请，请私下发给机主。");
             }catch{Log("剪贴板正被占用，请重试。");}
         };
     }
     void ProviderPage(){
         var p=views[1];CardTitle(p,"chip","共享设置");
-        var once=RightEdge(L(p,"仅授权本轮",333,18,152,32,13,false,Look.Grey));
-        once.TextAlign=ContentAlignment.MiddleRight;
+        networkHint=RightEdge(L(p,"",296,18,190,32,13,false,Look.Grey));
+        networkHint.TextAlign=ContentAlignment.MiddleRight;
         L(p,"一次性邀请",24,60,145,24,14,true);
         RightEdge(L(p,"计算设备",273,60,188,24,14,true));
         var box=Stretch(Add(p,new Card{Radius=9,Stroke=Look.C(0xd6dfed)},24,91,235,44));
-        code=Stretch(Add(box,new InvitationField{Font=Look.F(15),MaxLength=102,UseSystemPasswordChar=true,
+        code=Stretch(Add(box,new InvitationField{Font=Look.F(15),MaxLength=128,UseSystemPasswordChar=true,
             BorderStyle=BorderStyle.None,AccessibleName="一次性邀请，本机试跑时留空"},12,11,163,22));
         code.GotFocus+=(s,e)=>{box.Invalidate();code.Invalidate();};
         code.LostFocus+=(s,e)=>{box.Invalidate();code.Invalidate();};
         paste=RightEdge(Btn(box,"粘贴",null,179,5,50,34,Style.Link,13));
         paste.Click+=(s,e)=>{
-            if(code.TextLength>0){code.Clear();return;}
+            if(code.TextLength>0){ClearInvitation();return;}
             try{
                 ResetConsent();
                 var text=Clipboard.GetText(TextDataFormat.UnicodeText).Trim();
-                try{Session.Destination(text);}catch{
-                    inviteHint.Text="未粘贴有效邀请。请重新复制或手动输入。";inviteHint.ForeColor=Look.Red;
-                    Log("剪贴板中没有有效邀请，请重新复制。");return;
+                try{InviteCount(text);}catch{
+                    inviteHint.Text="请核对邀请和连接方式。";inviteHint.ForeColor=Look.Red;
+                    Log("邀请无效或服务器不匹配，请核对连接方式和临时身份。");return;
                 }
                 code.Text=text;
             }catch{Log("无法读取剪贴板，请手动粘贴邀请。");}
         };
         backend=RightEdge(Add(p,new Choice{Glyph="chip",AccessibleName="计算设备",Font=Look.F(14)},273,91,213,44));
         backend.Items.AddRange(new[]{"CPU","AMD / Intel · D3D11","NVIDIA · D3D11","NVIDIA · CUDA 试验"});backend.SelectedIndex=0;
-        inviteHint=Stretch(L(p,"",24,141,462,24,13,false,Look.Grey));
-        Rule(p,177,462);
-        lend=Stretch(Add(p,new ConsentCheck{Font=Look.F(14),Text="允许本轮使用所选设备执行矩阵乘法和 ReLU"},23,189,464,36));
-        clean=Stretch(Add(p,new ConsentCheck{Font=Look.F(14),Text="允许借算删除本轮新建的密文，清零并释放本轮资源"},23,228,464,36));
-        consentHint=Stretch(L(p,"完成或停止后都会清理。对方没有文件删除权限。",24,269,462,24,13,false,Look.Grey));
+        inviteHint=Stretch(L(p,"",24,143,462,33,13,false,Look.Grey));
+        singleDemo=RightEdge(Btn(p,"单批 · 1 批",null,264,143,108,33,Style.Nav,14));
+        manyDemo=RightEdge(Btn(p,"多批 · "+TrialBatches+" 批",null,378,143,108,33,Style.Nav,14));
+        singleDemo.Click+=(s,e)=>ChooseDemo(1);
+        manyDemo.Click+=(s,e)=>ChooseDemo(TrialBatches);
+        Rule(p,184,462);
+        lend=Stretch(Add(p,new ConsentCheck{Font=Look.F(14)},23,191,464,36));
+        clean=Stretch(Add(p,new ConsentCheck{Font=Look.F(14)},23,229,464,36));
+        consentHint=Stretch(L(p,"完成或中止均会清理。对方没有文件删除权限。",24,269,462,24,13,false,Look.Grey));
         join=Stretch(Btn(p,"加入并计算","play",24,310,462,46,Style.Main,15));
         local=Stretch(Btn(p,"本机试跑","play",24,310,462,46,Style.Main,15));
         lend.CheckedChanged+=(s,e)=>RefreshButtons();clean.CheckedChanged+=(s,e)=>RefreshButtons();
@@ -129,10 +128,10 @@ internal sealed partial class Desk {
         var p=views[3];p.Width=D(850);CardTitle(p,"help","快速上手");
         string[] labels={"本机试跑","借用算力","提供算力","核对与清理"};
         string[] hints={
-            "在「提供算力」留空邀请，选择 CPU，分别勾选两项授权，再点「本机试跑」。",
-            "选择双方可达的局域网地址，创建邀请并私下发给机主。邀请限用一次，3 分钟内有效。",
-            "机主可随时打开「算力控制」和「资源监控」。顶部可一键让行，停止本轮会尝试清理。",
-            "打开「清理回执」查看各项证据。成果位于发起端的「本机成果」，有疑问请机主检查残留。"
+            "在「提供算力」留空邀请，选 CPU 和单批或多批，分别勾选两项授权，再点「本机试跑」。",
+            "直连支持 1 至 100 批。自建服务器支持 2 至 100 批，须先在两端设置同一服务器。",
+            "核对地址和批数后授权。「算力控制」可随时调整限速，顶部可一键让行或停止。",
+            "「清理回执」显示保存进度与清理证据。成果在发起端的「本机成果」，存疑时请检查残留。"
         };
         for(int i=0;i<labels.Length;i++){
             L(p,labels[i],24,62+53*i,95,42,14,true,Look.Blue);

@@ -14,6 +14,10 @@ internal sealed class Consent {
     readonly DateTime expires=DateTime.UtcNow.AddMinutes(3);
     readonly bool approved;
     public Consent(bool lend, bool clean){ approved=lend && clean; }
+    internal void RequirePending(){
+        if(!approved || DateTime.UtcNow>expires || Volatile.Read(ref remaining)!=1)
+            throw new UnauthorizedAccessException("机主需要另行同意本轮计算和本轮清理。");
+    }
     public void Take(){
         if(!approved || DateTime.UtcNow>expires || Interlocked.Exchange(ref remaining,0)!=1)
             throw new UnauthorizedAccessException("机主需要另行同意本轮计算和本轮清理。");
@@ -103,8 +107,13 @@ internal sealed class StageRoot : IDisposable {
 #else
         private
 #endif
-        Lease(StageRoot r,Consent permit,string leaf,bool auto){
+        Lease(StageRoot r,Consent permit,string leaf,bool auto):this(r,Authorize(permit,leaf),auto){}
+        static string Authorize(Consent permit,string leaf){
             permit.Take();
+            return leaf;
+        }
+        internal Lease(BatchPermit batch):this(batch.Claim(),Guid.NewGuid().ToString("N")+".jsc",true){}
+        private Lease(StageRoot r,string leaf,bool auto){
             owner=r;Leaf=leaf;string p=r.Name(leaf);
             stream=new FileStream(p,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,4096,
                 (auto?FileOptions.DeleteOnClose:FileOptions.None)|FileOptions.WriteThrough);
@@ -127,6 +136,24 @@ internal sealed class StageRoot : IDisposable {
         public void Dispose(){stream.Dispose();}
     }
     public Lease New(Consent permission){return new Lease(this,permission);}
+    // A local, finite capability. Only the receiver owns this object. No path
+    // or deletion operation is accepted from the initiator.
+    internal sealed class BatchPermit {
+        readonly StageRoot owner;
+        readonly CancellationToken stop;
+        int left;
+        internal BatchPermit(StageRoot owner,Consent consent,int count,CancellationToken stop){
+            Compute.Require(count>=2 && count<=100);
+            stop.ThrowIfCancellationRequested();
+            consent.Take();
+            this.owner=owner;this.stop=stop;left=count;
+        }
+        internal StageRoot Claim(){
+            stop.ThrowIfCancellationRequested();
+            if(Interlocked.Decrement(ref left)<0)throw new UnauthorizedAccessException();
+            return owner;
+        }
+    }
     // The path never crosses the network. Every test, including file identity and DPAPI,
     // is repeated on the same exclusive handle used to request deletion.
     internal sealed class Candidate {

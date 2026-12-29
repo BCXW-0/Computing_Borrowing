@@ -11,7 +11,10 @@ link=c.CDLL(str(folder/'nvJitLink_130_0.dll'))
 def ok(rc):
     if rc: raise RuntimeError(f'CUDA compiler code {rc}')
 p=c.c_void_p()
+lab='--filelab' in sys.argv[2:]
 src=(base/'src/layer.cu').read_text(encoding='utf-8-sig').encode('utf8')
+if lab:
+    src+=b'\n'+(base/'tools/FileLab/Field.cu').read_bytes()
 ok(rtc.nvrtcCreateProgram(c.byref(p),src,b'layer.cu',0,None,None))
 try:
     cmd=(c.c_char_p*2)(b'--gpu-architecture=compute_75',b'--fmad=false')
@@ -26,6 +29,16 @@ try:
 finally:
     ok(rtc.nvrtcDestroyProgram(c.byref(p)))
 j=c.c_void_p()
+# These fixed kernels use only the sm_75 arithmetic and memory subset. Emit
+# a portable driver-JIT target for previous driver branches and link it below.
+if lab:
+    import re
+    raw=data.value
+    assert b'.target sm_75' in raw
+    raw,count=re.subn(rb'(?m)^\.version [0-9]+\.[0-9]+',b'.version 7.8',raw)
+    assert count==1
+    data=c.create_string_buffer(raw)
+    n=c.c_size_t(len(raw)+1)
 opts=(c.c_char_p*1)(b'-arch=sm_89')
 ok(link.nvJitLinkCreate(c.byref(j),1,opts))
 try:
@@ -34,7 +47,11 @@ try:
     size=c.c_size_t()
     ok(link.nvJitLinkGetLinkedCubinSize(j,c.byref(size)))
     print('Offline sm_89 cubin bytes:',size.value)
+    if lab:
+        native=c.create_string_buffer(size.value)
+        ok(link.nvJitLinkGetLinkedCubin(j,native))
+        (base/'tools/FileLab/Field.sm89.cubin').write_bytes(native.raw)
 finally:
     ok(link.nvJitLinkDestroy(c.byref(j)))
-(base/'src/layer.ptx').write_bytes(data.value)
+(base/('tools/FileLab/Field.ptx' if lab else 'src/layer.ptx')).write_bytes(data.value.rstrip()+b'\n' if lab else data.value)
 print('Embedded PTX bytes:',len(data.value))

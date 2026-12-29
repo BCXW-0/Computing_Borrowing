@@ -12,7 +12,7 @@ using System.Threading;
 
 internal enum Phase { Ready,Connecting,Paired,Saved,Cleared }
 
-internal static class Session {
+internal static partial class Session {
     internal static readonly string[] Backends={"CPU","Direct3D 11 · AMD / Intel","Direct3D 11 · NVIDIA","CUDA · NVIDIA（试验）"};
     public static bool IsPrivate(IPAddress ip){
         if(ip.AddressFamily!=AddressFamily.InterNetwork)return false;
@@ -25,25 +25,16 @@ internal static class Session {
     }
     static byte[] Hash(byte[] x){using(var h=SHA256.Create())return h.ComputeHash(x);}
     static X509Certificate2 Certificate(){
-        // Schannel on .NET Framework requires a discoverable provider key for the TLS endpoint.
-        // The short-lived TLS identity is separate from the non-exported result private key.
-        using(var key=new RSACng(2048)){
-            var req=new CertificateRequest("CN=JieSuan",key,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
-            using(var c=req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-2),DateTimeOffset.UtcNow.AddMinutes(7))){
-                byte[] tmp=c.Export(X509ContentType.Pfx);
-                try{return new X509Certificate2(tmp,(string)null,X509KeyStorageFlags.UserKeySet);}
-                finally{Cipher.Zero(tmp);}
-            }
-        }
+        return RelayTls.Identity(7);
     }
     static void Guard(SslStream s){
         if(!s.IsEncrypted||!s.IsSigned||(int)s.SslProtocol!=12288)
             throw new AuthenticationException("连接要求 TLS 1.3。");
     }
     static void Configure(TcpClient t){t.NoDelay=true;t.ReceiveTimeout=60000;t.SendTimeout=15000;}
-    static string Save(byte[] data,string folder,Action<string> log){
+    static string Save(byte[] data,string folder,Action<string> log,string localName=null){
         Directory.CreateDirectory(folder);
-        string final=Path.Combine(folder,Guid.NewGuid().ToString("N")+".jsr");
+        string final=Path.Combine(folder,(localName??Guid.NewGuid().ToString("N"))+".jsr");
         string part=final+".partial";
         bool committed=false;
         try{
@@ -69,15 +60,30 @@ internal static class Session {
             .Concat(BitConverter.GetBytes((ushort)endpoint.Port)).Concat(fingerprint).Concat(ticket).ToArray());
     }
     static byte[] Decode(string code){
-        if(code==null||code.Length!=101||!code.StartsWith("JS21-",StringComparison.Ordinal))throw new FormatException();
+        if(code==null||code.Length!=101)throw new FormatException();
+        bool many=code.StartsWith("JS23-",StringComparison.Ordinal);
+        if(!many&&!code.StartsWith("JS21-",StringComparison.Ordinal))throw new FormatException();
         byte[] b=Convert.FromBase64String(code.Substring(5));
-        Compute.Require(b.Length==70);
+        if(b.Length!=(many?71:70)||BitConverter.ToUInt16(b,4)==0||
+            (many&&(b[70]<2||b[70]>100))||Convert.ToBase64String(b)!=code.Substring(5)){
+            Cipher.Zero(b);throw new FormatException();
+        }
         return b;
     }
+    internal static int BatchCount(string code){
+        byte[] b=Decode(code);
+        try{
+            if(!IsPrivate(new IPAddress(b.Take(4).ToArray())))throw new FormatException();
+            return b.Length==71?b[70]:1;
+        }finally{Cipher.Zero(b);}
+    }
     public static IPAddress Destination(string code){
-        var ip=new IPAddress(Decode(code).Take(4).ToArray());
-        if(!IsPrivate(ip))throw new FormatException();
-        return ip;
+        byte[] b=Decode(code);
+        try{
+            var ip=new IPAddress(b.Take(4).ToArray());
+            if(!IsPrivate(ip))throw new FormatException();
+            return ip;
+        }finally{Cipher.Zero(b);}
     }
     static void Check(Stream s,int marker,byte expected,byte[] id){
         if(marker!=expected||!Equal(Compute.Read(s,32),id))throw new InvalidDataException("本轮确认缺失。");
@@ -161,6 +167,10 @@ internal static class Session {
     public static void Provide(string code,Consent consent,int backend,Action<string> log,CancellationToken stop,Action<Phase> report=null,Receipt receipt=null,WorkLimits limits=null){
         if(backend<0||backend>=Backends.Length)throw new ArgumentException();
         IPAddress ip=Destination(code);
+        if(code.StartsWith("JS23-",StringComparison.Ordinal)){
+            ProvideMany(ip,code,consent,backend,log,stop,report,receipt,limits);
+            return;
+        }
         byte[] b=Decode(code);
         int port=BitConverter.ToUInt16(b,4);
         byte[] pin=b.Skip(6).Take(32).ToArray(),ticket=b.Skip(38).ToArray();

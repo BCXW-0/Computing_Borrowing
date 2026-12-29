@@ -52,10 +52,12 @@ internal sealed class CpuSlider:Canvas {
 
 internal sealed partial class Desk {
     CpuSlider cpu;
+    NumericUpDown network;
+    int networkLimit=512;
     Choice ramChooser,gpuChooser,timeChooser,vramChooser;
     ConsentCheck autoYield;
     KeyButton giveWay,instant,toolsBack,adjustLink,detailsLink;
-    Label cpuText,reasonText,policyText,remainingTime,gpuText;
+    Label cpuText,reasonText,policyText,remainingTime,gpuText,rateRange;
     Card policy;
     readonly int[] memoryValues={256,512,1024,2048,4096},periods={10,20,30,60,120,240},
         gaps={120,40,8,0},videoValues={128,256,512,1024,2048};
@@ -69,10 +71,22 @@ internal sealed partial class Desk {
     }
     void ControlPage(){
         var p=views[4];
-        CardTitle(p,"settings","计算进程限额");
-        cpuText=RightEdge(L(p,"10%",327,14,159,40,22,true,Look.Blue));cpuText.TextAlign=ContentAlignment.MiddleRight;
-        L(p,"CPU 上限",24,62,196,24,14,true);
-        cpu=Stretch(Add(p,new CpuSlider(),24,89,462,50));cpu.Changed+=SettingsChanged;
+        CardTitle(p,"settings","算力与网络限额");
+        L(p,"CPU 上限",24,62,80,24,14,true);
+        cpuText=Stretch(L(p,"10%",104,58,144,32,18,true,Look.Blue));cpuText.TextAlign=ContentAlignment.MiddleRight;
+        cpu=Stretch(Add(p,new CpuSlider(),24,89,224,50));cpu.Changed+=SettingsChanged;
+        RightEdge(L(p,"多批网络限速",264,62,100,24,14,true));
+        rateRange=RightEdge(L(p,"64 – 4096",365,62,121,24,13,false,Look.Grey));
+        rateRange.TextAlign=ContentAlignment.MiddleRight;
+        var rateBox=RightEdge(Add(p,new Card{Radius=9,Stroke=Look.C(0xd6dfed)},264,92,222,43));
+        network=Add(rateBox,new NumericUpDown{Minimum=64,Maximum=4096,Increment=64,Value=networkLimit,
+            Font=Look.F(16,true),BorderStyle=BorderStyle.None,ForeColor=Look.Blue,
+            AccessibleName="多批网络限速，64 至 4096 KiB/s"},14,10,134,24);
+        L(rateBox,"KiB/s",163,8,53,27,14,false,Look.Body);
+        network.ValueChanged+=(s,e)=>{networkLimit=(int)network.Value;SettingsChanged();};
+        network.Enter+=(s,e)=>network.Select(0,network.Text.Length);
+        network.GotFocus+=(s,e)=>rateBox.Invalidate();
+        network.LostFocus+=(s,e)=>rateBox.Invalidate();
         ramChooser=Pick(p,"提交内存上限",new[]{"256 MiB","512 MiB","1 GiB","2 GiB","4 GiB"},2,24,148,224);
         timeChooser=Pick(p,"本轮最长时间",new[]{"10 秒","20 秒","30 秒","1 分钟","2 分钟","4 分钟"},3,264,148,222);
         gpuChooser=Pick(p,"GPU 计算间隔",new[]{"轻量   ·   120 ms","均衡   ·   40 ms","紧凑   ·   8 ms","禁用 GPU"},1,24,239,224);
@@ -82,13 +96,13 @@ internal sealed partial class Desk {
         CardTitle(policy,"shield","前台优先");
         autoYield=Stretch(Add(policy,new ConsentCheck{Font=Look.F(15,true),Text="自动让行",Checked=true},23,60,272,35));
         autoYield.CheckedChanged+=(s,e)=>SettingsChanged();
-        Stretch(L(policy,"在其他窗口操作、系统繁忙或用电池时，CPU 至多 3%，GPU 间隔至少 120 ms。",24,98,272,57,13,false,Look.Grey));
-        Rule(policy,166,272);
-        reasonText=Stretch(L(policy,"",24,176,272,31,14,true,Look.Blue));
-        policyText=Stretch(L(policy,"",24,209,272,30,14,false,Look.Body));
-        remainingTime=Stretch(L(policy,"",24,241,272,29,13,false,Look.Grey));
-        giveWay=Stretch(Btn(policy,"一键让行","pulse",24,284,272,45,Style.Main,15));
-        Stretch(L(policy,"让行时 CPU 最多 1%，GPU 间隔 200 ms。",22,335,276,29,12,false,Look.Grey));
+        Stretch(L(policy,"切到其他应用、系统繁忙或用电池时，CPU 至多 3%，GPU 间隔至少 120 ms，多批收发合计限至 64 KiB/s。",24,96,272,64,13,false,Look.Grey));
+        Rule(policy,169,272);
+        reasonText=Stretch(L(policy,"",24,176,272,29,14,true,Look.Blue));
+        policyText=Stretch(L(policy,"",24,205,272,27,14,false,Look.Body));
+        remainingTime=Stretch(L(policy,"",24,232,272,27,13,false,Look.Grey));
+        giveWay=Stretch(Btn(policy,"一键让行","pulse",24,272,272,43,Style.Main,15));
+        Stretch(L(policy,"一键让行时，CPU 至多 1%，GPU 间隔 200 ms，多批收发限至 64 KiB/s。",24,320,272,48,13,false,Look.Grey));
         giveWay.Click+=(s,e)=>ToggleYield();
         instant=RightEdge(Btn(bar,"一键让行","pulse",366,4,128,34,Style.Main));
         instant.Visible=false;instant.Click+=(s,e)=>ToggleYield();
@@ -105,9 +119,16 @@ internal sealed partial class Desk {
         SettingsChanged();
         if(sharing)Log(forced?"已切换到让行模式。":"已恢复此前设置，仍遵守自动让行策略。");
     }
+    void RefreshNetworkLimit(){
+        bool active=sharing&&roundCount>1;
+        int current=active?receipt.Flow.RateKiB:networkLimit;
+        rateRange.Text=active?"生效 "+current+" KiB/s":"64 – 4096";
+        rateRange.ForeColor=active&&current<networkLimit?Look.Amber:Look.Grey;
+        networkHint.Text=(active?"本轮限速 ":"多批上限 ")+current+" KiB/s";
+    }
     void SettingsChanged(){
         if(cpu==null||autoYield==null)return;
-        cpuText.Text="设定 "+cpu.Percent+"%";
+        cpuText.Text=cpu.Percent+"%";
         gpuText.Text=gpuChooser.SelectedIndex==3?"已禁用 GPU。正在使用显卡的共享会停止。":
             "仅调节批次间隔。采样发现显存超线才会停止，可能漏过短时峰值。";
         instant.Text=giveWay.Text=forced?"恢复设置":"一键让行";
