@@ -22,7 +22,10 @@ def route_panel(events,now):
         if item.get('selected') in ROUTES:active=item['selected']
     last=recent[-1]
     age=(now-datetime.fromisoformat(last['at'])).total_seconds()
-    if last.get('confirmed') is True:status='本轮传输已完成'
+    if last.get('verification')=='failed':status='当前核对失败，请检查授权、分块和回执'
+    elif last.get('verification')=='checking':status='正在核对分块与回执'
+    elif last.get('verification')=='inventory':status='目录已核对，内容未复核'
+    elif last.get('confirmed') is True:status='本轮传输已完成'
     elif last.get('remaining_bytes')==0:status='分块已收齐，等待最终确认'
     elif not 0<=age<=120:status='等待新的分块回执'
     elif active:status='本块选用 '+ROUTES[active]

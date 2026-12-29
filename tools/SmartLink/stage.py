@@ -6,18 +6,22 @@ import secrets
 import shutil
 import time
 
-from model import Block, Plan, MIB, Budget, check, digest, directory, publish, read, single_writer
+from model import Block, Plan, MIB, Budget, check, digest, directory, encode, publish, read, single_writer
 from receipts import history, save_plan
 
 
-def stage(state, outbox, weights, box, expires, now=time.time):
+def stage(state, outbox, weights, box, expires, now=time.time, *, mode="paired", recheck=False):
     """Inputs are local approved paths and an application-owned AESGCM instance."""
     with single_writer(state):
-        return _stage(state, outbox, weights, box, expires, now)
+        return _stage(state, outbox, weights, box, expires, now, mode, recheck)
 
 
-def _stage(state, outbox, weights, box, expires, now):
+def _stage(state, outbox, weights, box, expires, now, mode, recheck):
     tag, expected, rows, sessions = history(state)
+    check(mode in ("paired", "ssh") and (not recheck or mode == "paired"), "authorization mode")
+    policy = state/"task-mode.json"
+    if policy.exists():
+        check(read(policy, 512) == encode([sessions.source, mode]), "task mode changed")
     check(directory(outbox).name == tag and 0 < expires-now() <= 28800, "scope")
     raw_manifest = read(state/"blocks.json", 2*MIB)
     check(digest(raw_manifest) == sessions.source, "source changed")
@@ -50,10 +54,11 @@ def _stage(state, outbox, weights, box, expires, now):
                 missing.append(Block(name, len(data), digest(data)))
             check(not f.read(1), "length")
     # A new paired run can re-confirm previous receipts without resending their bytes.
-    missing.extend(b for name, b in sessions.pending.items() if name in rows)
+    if mode == "paired" and (missing or sessions.pending or recheck):
+        missing.extend(Block(n, rows[n]["size"], rows[n]["sha"]) for n in expected if n in rows)
     if not missing:
         return None
-    plan = Plan(tag, run, expires, tuple(missing))
+    plan = Plan(tag, run, expires, tuple(missing), mode)
     check(set(sessions.pending.values()) <= set(plan.blocks), "pending ciphertext changed")
     save_plan(state, plan, sessions.source, Budget(plan, state))
     return plan

@@ -163,6 +163,7 @@ class Sink:
 
 async def provide(plan, box, paths, root, budget):
     """No keys for the model. Only allow the selected ciphertext manifest."""
+    check(plan.mode == "paired" and paths, "paired receiver required")
     sink = Sink(plan, root, budget)
     async with AsyncExitStack() as stack:
         session, pipes = await negotiate(stack, plan, box, paths, budget, False)
@@ -190,7 +191,8 @@ async def provide(plan, box, paths, root, budget):
                     last, serial = index, serial + 1
                 if box.arrived(end):
                     done = await receive(box, session, plan, "end", budget)
-                    check(type(done) is dict and set(done) == {"reconfirm"}, "end")
+                    check(type(done) is dict and set(done) == {"reconfirm", "verify"}
+                          and type(done["verify"]) is bool, "end")
                     indices = done["reconfirm"]
                     check(type(indices) is list and len(indices) <= len(plan.blocks)
                           and indices == sorted(set(indices)), "reconfirm")
@@ -202,6 +204,8 @@ async def provide(plan, box, paths, root, budget):
                     items = await box.inventory()
                     check(all(items.get(b.name) == b.size for b in plan.blocks), "inventory")
                     await control(box, session, plan, "finished", "ok")
+                    if done["verify"]:
+                        await verify_local(box, session, plan, budget, sink)
                     return len(sink.published)
                 await asyncio.sleep(POLL)
         finally:
@@ -209,6 +213,28 @@ async def provide(plan, box, paths, root, budget):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def verify_local(box, session, plan, budget, sink):
+    challenge = await receive(box, session, plan, "verify", budget)
+    check(type(challenge) is str and len(challenge) == 32, "verification request")
+    try:
+        for index in range(len(plan.blocks)):
+            budget.left()
+            check(sink.state(index) is not None, "missing cached block")
+    except (OSError, Refused):
+        await control(box, session, plan, "verified", [challenge, False])
+        raise
+    await control(box, session, plan, "verified", [challenge, True])
+
+
+async def verify_peer(box, session, plan, budget):
+    # Session authentication covers the complete approved plan. Never reuse a saved finish.
+    challenge = os.urandom(16).hex()
+    await control(box, session, plan, "verify", challenge)
+    wait = 60 + sum(b.size for b in plan.blocks) / (64 << 20)
+    proof = await receive(box, session, plan, "verified", budget, wait)
+    check(proof == [challenge, True], "provider content check failed")
 
 
 async def request(pipe, op, index, data, timeout, before_body=lambda: None):
@@ -281,7 +307,9 @@ async def retire(plan, box, session, budget, index):
     return False
 
 
-async def transfer(plan, box, paths, source, budget, confirmed, record, report=lambda _: None):
+async def transfer(plan, box, paths, source, budget, confirmed, record, report=lambda _: None,
+                   *, verify=False):
+    plan.check_paths(paths)
     check(set(confirmed) <= {row.name for row in plan.blocks}, "scope")
     items = await box.inventory()
     pending = []
@@ -353,10 +381,12 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
                     if sel and key in sel.tracks else None})
         if session:
             previous = [i for i, b in enumerate(plan.blocks) if b.name in confirmed]
-            await control(box, session, plan, "end", {"reconfirm": previous})
+            report({"verification": "pending", "remaining_bytes": 0})
+            await control(box, session, plan, "end", {"reconfirm": previous, "verify": verify})
             # Large recoveries re-read local ciphertext. The session deadline still takes priority.
             wait = 60 + sum(plan.blocks[i].size for i in previous) / (64 << 20)
             check(await receive(box, session, plan, "finished", budget, wait) == "ok", "receipt")
+        report({"verification": "checking"})
         latest = await box.inventory()
         check(all(latest.get(b.name) == b.size for b in plan.blocks), "incomplete")
-        return session is not None
+        return session

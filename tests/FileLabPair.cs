@@ -75,7 +75,34 @@ internal static class LocalPair {
     static void Await(Func<bool> ready){
         if(!SpinWait.SpinUntil(ready,15000))throw new TimeoutException();
     }
+    // Isolated CPU fixture for interrupted Inbox tests. Exercise real encryption and owner receipts.
+    static void ReplayImage(){
+        using(var key=new RSACng(3072)){
+            byte[] request=Session.MakeRequest(key),ctx=PrivateReturn.Context(request,"render.jri");
+            string stem=Session.Stem(request),root=FileLab.Root;
+            FileLab.Publish(Path.Combine(root,stem+".jsq"),request);
+            var field=new ushort[640*448];
+            for(int y=0;y<896;y++)for(int x=0;x<1280;x++){
+                long a=(2*x+1-1280)*22282L+ctx[0]*53,b=(2*y+1-896)*22282L-ctx[1]*53;
+                for(int n=0;n<240&&a*a+b*b<(1L<<50);n++){
+                    field[(y/2)*640+x/2]++;
+                    long next=((a*a-b*b)>>24)-13421773;
+                    b=((a*b)>>23)+2617246;
+                    a=next;
+                }
+            }
+            var raw=new byte[PrivateReturn.Pixels];
+            Buffer.BlockCopy(field,0,raw,0,raw.Length);
+            var sealedImage=PrivateReturn.Seal(key.ExportParameters(false).Modulus,ctx,PrivateReturn.PackPixels(raw));
+            FileLab.Publish(Path.Combine(root,stem+".render.jri"),sealedImage);
+            PrivateReturn.PublishLog(request,"JS24 task=render fixture=cpu worker=0 SHA256="+Session.Digest(sealedImage));
+            string leaf=Path.GetFileName(Directory.GetFiles(root,stem+".r*.jlg").Single());
+            PrivateReturn.Receive(key,request,leaf.Substring(stem.Length+1));
+            PrivateReturn.Receive(key,request,"render.jri");
+        }
+    }
     [STAThread] public static int Main(string[] args){
+        if(args.Length==1&&args[0]=="--replay-image"){ReplayImage();return 0;}
         if(args.Length==1&&args[0]=="--compute")return Compute.Child();
         if(args.Length==1&&args[0]=="--field")return CudaGpu.FieldChild();
         if(args.Length==1&&args[0]=="--observe"){

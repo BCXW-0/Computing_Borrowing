@@ -33,7 +33,7 @@ async def bench(kind, chunk, count):
             entries.append(Block(name,len(data),digest(data)))
             hashes.append(digest(raw))
         del data,raw
-        plan = Plan(tag,secrets.token_hex(8),int(time.time())+600,tuple(entries))
+        plan = Plan(tag,secrets.token_hex(8),int(time.time())+600,tuple(entries),"paired")
         a,b = Session(plan),Session(plan)
         a.pair(b.public)
         b.pair(a.public)

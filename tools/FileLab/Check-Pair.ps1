@@ -1,4 +1,4 @@
-param([switch]$LocalCuda)
+param([switch]$LocalCuda,[switch]$ImageReplay)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location -LiteralPath $root
@@ -21,6 +21,7 @@ try{
     & python .\tools\TwinLab\verify_results.py "$folder\results-cpu" 4
     if($LASTEXITCODE -ne 0){throw 'Independent output check failed.'}
     & .\tests\FileLabReceive.ps1 -Folder $folder
+    if($ImageReplay){& .\tests\FileLabInbox.ps1 -Folder $folder}
     if($LocalCuda){
         & python .\tools\TwinLab\verify_results.py "$folder\results-cuda" 4
         if($LASTEXITCODE -ne 0){throw 'Local CUDA verification failed.'}

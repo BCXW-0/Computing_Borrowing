@@ -11,9 +11,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct import Path as Direct, loop_factory
 from mailbox_link import Lar, Local
-from model import Budget, Plan, check, digest, directory, encode, publish, read, single_writer
+from model import Block, Budget, Plan, Refused, check, digest, directory, encode, publish, read, single_writer
 from receipts import append_record, audit, history
-from router import provide, transfer
+from router import provide, transfer, verify_peer
 
 
 def report(obj):
@@ -46,7 +46,25 @@ async def check_inventory(lar, rows):
     check(all(items.get(n) == r["size"] for n, r in rows.items()), "confirmed block missing or changed")
 
 
-async def finalize(state, lar, budget):
+async def check_contents(lar, rows, budget, session=None):
+    await check_inventory(lar, rows)
+    verified = set()
+    if session is not None:
+        check(lar.plan.mode == "paired", "unexpected verification session")
+        for b in lar.plan.blocks:
+            check(b.name in rows and rows[b.name]["sha"] == b.sha and rows[b.name]["size"] == b.size,
+                  "verification scope")
+        await verify_peer(lar, session, lar.plan, budget)
+        verified = {b.name for b in lar.plan.blocks}
+    # No active receiver, or a block from an earlier plan. A listing cannot prove its contents.
+    for name, row in rows.items():
+        if name not in verified:
+            budget.left()
+            await lar.verify_receipt(Block(name, row["size"], row["sha"]))
+    await check_inventory(lar, rows)
+
+
+async def finalize(state, lar, budget, session=None):
     # The application still authenticates each blob and the assembled weights before loading.
     budget.left()
     tag, expected, rows, sessions = history(state)
@@ -55,7 +73,7 @@ async def finalize(state, lar, budget):
     check(not any(g.get("synthetic") for g in json.loads(read(state/"blocks.json",2<<20))),
           "measurement only")
     check(tag == lar.plan.tag and set(expected) == set(rows), "incomplete receipts")
-    await check_inventory(lar, rows)
+    await check_contents(lar, rows, budget, session)
 
     def before_publish():
         budget.left()
@@ -73,10 +91,12 @@ async def finalize(state, lar, budget):
 
 def trace(state):
     def emit(event):
+        emit.last = event
         report(event)
         obj = dict(event, at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
         with (state/"routes.jsonl").open("ab") as out:
             out.write(encode(obj)+b"\n")
+    emit.last = {}
     return emit
 
 
@@ -94,7 +114,7 @@ async def run(args):
               root.parent.name == "TEMP(Data transmission)", "destination")
         budget = Budget(plan, root, args.minutes*60, args.reserve*60)
         paths = endpoints(args)
-        check(paths, "select candidates")
+        check(plan.mode == "paired" and paths, "paired receiver required")
         with single_writer(root, "smartlink.lock"):
             await provide(plan, Local(root, budget), paths, root, budget)
         print("Completed", flush=True)  # no device, paths or logs on lender
@@ -103,49 +123,71 @@ async def run(args):
     state = directory(args.state)
     budget = Budget(plan, state, args.minutes*60, args.reserve*60)
     with single_writer(state):
-        tag, expected, rows, sessions = history(state)
-        check(tag == plan.tag, "task")
-        sessions.validate(plan)
-        allowed = {row.name for row in plan.blocks}
-        for row in plan.blocks:
-            check(row.name in expected and row.size == expected[row.name][0]+28, "sealed block")
-        known = {n: r["sha"] for n, r in rows.items() if n in allowed}
-        check(all(b.name not in known or known[b.name] == b.sha for b in plan.blocks), "receipt")
-        lar = Lar(directory(args.channel), plan, budget)
-        if args.action == "offer":
-            items = await lar.inventory()
-            name = plan.leaf("manifest")
-            if name in items:
-                check(items[name] == len(raw) and await lar.get_manifest() == raw, "offer conflict")
-            else:
-                await lar.put(name, raw)
-            report({"manifest": name, "approval_sha256": digest(raw)})
-            return
-        paths = endpoints(args)
-        if rows:
-            await check_inventory(lar, rows)
-        fresh_pair = paths and plan.run not in sessions.runs and sessions.pending
-        if len(known) == len(plan.blocks) and not fresh_pair:
-            if args.finalize:
-                await finalize(state, lar, budget)
-            check(not sessions.pending, "missing authenticated finished; re-pair with fresh plan")
-            report({"remaining_blocks": 0, "action": "no_upload"})
-            return
-        if plan.run in sessions.runs:
-            check(not paths and not sessions.pending and sessions.runs[plan.run][0] == "ssh",
-                  "fresh paired plan required")
-        else:
-            sessions.record(plan, "paired" if paths else "ssh")
         emit = trace(state)
-        finished = await transfer(plan, lar, paths, lar.src, budget, known,
-                                  lambda *values: journal(sessions, plan, *values), emit)
-        budget.left()
-        if paths:
-            check(finished is True, "missing authenticated finished")
-            sessions.record(plan, "finished")
-        emit({"confirmed": True, "remaining_bytes": 0})
+        if args.action == "send":
+            emit({"verification": "checking", "remaining_blocks": len(plan.blocks)})
+        try:
+            await dispatch(args, plan, raw, state, budget, emit)
+        except (Exception, asyncio.CancelledError):
+            if args.action == "send" and emit.last.get("verification") != "pending":
+                emit({"verification": "failed"})
+            raise
+
+
+async def dispatch(args, plan, raw, state, budget, emit):
+    tag, expected, rows, sessions = history(state)
+    check(tag == plan.tag, "task")
+    sessions.validate(plan)
+    allowed = {row.name for row in plan.blocks}
+    for row in plan.blocks:
+        check(row.name in expected and row.size == expected[row.name][0]+28, "sealed block")
+    known = {n: r["sha"] for n, r in rows.items() if n in allowed}
+    check(all(b.name not in known or known[b.name] == b.sha for b in plan.blocks), "receipt")
+    lar = Lar(directory(args.channel), plan, budget)
+    if args.action == "offer":
+        check(plan.mode == "paired", "only paired plans can be offered")
+        items = await lar.inventory()
+        name = plan.leaf("manifest")
+        if name in items:
+            check(items[name] == len(raw) and await lar.get_manifest() == raw, "offer conflict")
+        else:
+            await lar.put(name, raw)
+        report({"manifest": name, "approval_sha256": digest(raw), "mode": plan.mode})
+        return
+    paths = endpoints(args)
+    plan.check_paths(paths)
+    if args.finalize:
+        check(not any(g.get("synthetic") for g in json.loads(read(state/"blocks.json", 2<<20))),
+              "measurement only")
+        check(set(expected) == set(rows) | allowed, "incomplete final plan")
+    if rows:
+        await check_inventory(lar, rows)
+    fresh_pair = paths and plan.run not in sessions.runs
+    if len(known) == len(plan.blocks) and not fresh_pair:
+        if sessions.pending:
+            emit({"remaining_bytes": 0, "verification": "pending"})
+            raise Refused("missing authenticated finished; re-pair with fresh plan")
         if args.finalize:
             await finalize(state, lar, budget)
+        emit({"remaining_blocks": 0, "remaining_bytes": 0, "action": "no_upload",
+              "verification": "verified" if args.finalize else "inventory", "confirmed": args.finalize})
+        return
+    if plan.run in sessions.runs:
+        check(not paths and not sessions.pending and sessions.runs[plan.run][0] == "ssh",
+              "fresh paired plan required")
+    else:
+        sessions.record(plan, plan.mode)
+    session = await transfer(plan, lar, paths, lar.src, budget, known,
+                             lambda *values: journal(sessions, plan, *values), emit,
+                             verify=args.finalize)
+    budget.left()
+    if paths:
+        check(session is not None, "missing authenticated finished")
+        sessions.record(plan, "finished")
+    if args.finalize:
+        emit({"verification": "checking"})
+        await finalize(state, lar, budget, session)
+    emit({"confirmed": True, "remaining_bytes": 0})
 
 
 def cli():

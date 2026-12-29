@@ -39,9 +39,9 @@ class Lar:
         self.src = directory(base/"Outbox"/plan.tag)
         self.inbox = directory(base/"Inbox"/plan.tag)
         self.expected = {b.name: b for b in plan.blocks}
-        self.outgoing = {plan.leaf(k) for k in ("sender", "sender-offer", "end", "fence",
+        self.outgoing = {plan.leaf(k) for k in ("sender", "sender-offer", "end", "fence", "verify",
                          "sample-0", "sample-1", "sample-2", "sample-3", "manifest")}
-        self.incoming = {plan.leaf(k) for k in ("home", "home-offer", "finished", "retired")}
+        self.incoming = {plan.leaf(k) for k in ("home", "home-offer", "finished", "retired", "verified")}
         for i in range(len(plan.blocks)):
             self.outgoing.add(plan.leaf(f"ask-{i}"))
             self.incoming.add(plan.leaf(f"grant-{i}"))
@@ -104,8 +104,17 @@ class Lar:
         return await self.get(self.plan.leaf("manifest"), 192*1024)
 
     async def get(self, name, cap):
-        check((name in self.incoming or name in self.expected or name == self.plan.leaf("manifest")) and
-              0 < self.seen.get(name, 0) <= cap <= LIMIT, "scope")
+        check(name in self.incoming or name in self.expected or name == self.plan.leaf("manifest"), "scope")
+        return await self._readback(name, cap)
+
+    async def verify_receipt(self, block):
+        # A resume plan can omit earlier receipts. Allow those task blocks for reads only.
+        check(re.fullmatch(self.plan.tag+r"-w[0-9]{5}\.bin", block.name)
+              and self.seen.get(block.name) == block.size, "receipt scope")
+        block.verify(await self._readback(block.name, block.size))
+
+    async def _readback(self, name, cap):
+        check(0 < self.seen.get(name, 0) <= cap <= LIMIT, "scope")
         leaf = "read-" + secrets.token_hex(6) + "-" + name
         result = await self.call("get", self.remote+"\\"+name, self.plan.tag+"\\"+leaf)
         data = read(self.inbox / leaf, cap, self.seen[name])

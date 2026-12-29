@@ -76,6 +76,11 @@ class NoRoute:
         pass
 
 
+def standalone(test):
+    test.mode = "ssh"
+    return test
+
+
 class Test(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -90,6 +95,7 @@ class Test(unittest.TestCase):
         self.box = AESGCM(AESGCM.generate_key(bit_length=256))
         self.data = [os.urandom(2*MIB), os.urandom(128*1024)]
         self.reports = []
+        self.mode = getattr(getattr(self, self._testMethodName), "mode", "paired")
         self.build()
 
     def build(self):
@@ -99,7 +105,7 @@ class Test(unittest.TestCase):
         source.write_bytes(raw)
         (self.state/"blocks.json").write_bytes(encode([dict(sha=digest(raw), blocks=rows)]))
         self.weights = [(source, digest(raw))]
-        plan = stage(self.state, self.src, self.weights, self.box, int(time.time())+600)
+        plan = stage(self.state, self.src, self.weights, self.box, int(time.time())+600, mode=self.mode)
         self.plan = Plan.parse(plan.data())
         self.sessions = history(self.state)[3]
         self.office = Budget(plan,self.state)
@@ -160,11 +166,13 @@ class Test(unittest.TestCase):
         s.tracks["ice"] = Sample([8*MIB]*3,setup=20)
         self.assertEqual(s.choose(16*MIB),"ssh")
 
+    @standalone
     def test_ssh_native(self):
         asyncio.run(self.send({}))
         self.assertEqual(len(self.lar.writes),2)
         self.assertEqual(audit(self.state)["routes"]["ssh"]["blocks"],2)
 
+    @standalone
     def test_finalize(self):
         with self.assertRaises(Refused):
             asyncio.run(finalize(self.state,self.lar,self.office))
@@ -173,7 +181,7 @@ class Test(unittest.TestCase):
         self.assertTrue(audit(self.state)["ready_record"])
 
     def test_standalone_sample(self):
-        plan=prepare(self.top,self.top,size=128*1024,count=2)
+        plan=prepare(self.top,self.top,size=128*1024,count=2,mode='ssh')
         state=self.top/plan.tag
         dst=self.top/"TEMP(Data transmission)"/plan.tag
         dst.mkdir()
@@ -257,6 +265,7 @@ class Test(unittest.TestCase):
         self.assertIn("本块选用 SSH",route_panel(events,now))
         self.assertNotIn("本块选用",route_panel(events,now.replace(year=now.year+1)))
 
+    @standalone
     def test_ssh_uncertain(self):
         self.lar.lost = True
         asyncio.run(self.send({}))
@@ -290,6 +299,7 @@ class Test(unittest.TestCase):
         with self.assertRaises(Refused):
             s.commit(0,self.plan.blocks[0].load(self.src))
 
+    @standalone
     def test_ack_unknown_local(self):
         b = self.plan.blocks[0]
         publish(self.root,b.name,b.load(self.src))
@@ -297,6 +307,7 @@ class Test(unittest.TestCase):
         self.assertEqual(self.lar.writes,[self.plan.blocks[1].name])
         self.assertEqual(audit(self.state)["confirmed"],2)
 
+    @standalone
     def test_conflict(self):
         b = self.plan.blocks[0]
         publish(self.root,b.name,os.urandom(b.size))
@@ -304,21 +315,28 @@ class Test(unittest.TestCase):
             asyncio.run(self.send({}))
         self.assertEqual(self.lar.writes,[])
 
+    @standalone
     def test_confirmed_missing(self):
         b = self.plan.blocks[0]
         with self.assertRaises(Refused):
             asyncio.run(self.send({}, {b.name:b.sha}))
         self.assertEqual(self.lar.writes,[])
 
-    async def entry(self, paired=False, ready=False, plan=None):
+    async def entry(self, paired=False, ready=False, plan=None, action="send"):
         plan = plan or self.plan
-        args = SimpleNamespace(action="send", manifest=self.state/plan.leaf("manifest"),
+        args = SimpleNamespace(action=action, manifest=self.state/plan.leaf("manifest"),
                                approve=digest(plan.data()), minutes=5, reserve=0,
                                state=self.state, channel=self.top, finalize=ready)
         paths = {"tcp": NoRoute()} if paired else {}
         with patch.object(link, "Lar", return_value=self.lar), patch.object(link, "endpoints",
                 return_value=paths), redirect_stdout(io.StringIO()):
             await link.run(args)
+
+    def panel(self):
+        from datetime import datetime
+        from rates import route_panel
+        events = [json.loads(s) for s in (self.state/"routes.jsonl").read_bytes().splitlines()]
+        return route_panel(events, datetime.now().astimezone())
 
     async def together(self, plan=None, ready=False):
         plan = plan or self.plan
@@ -336,6 +354,7 @@ class Test(unittest.TestCase):
                 provider.cancel()
                 await asyncio.gather(provider, return_exceptions=True)
 
+    @standalone
     def test_send_entry_rechecks_all_receipts(self):
         asyncio.run(self.entry())
         asyncio.run(self.entry())
@@ -345,6 +364,150 @@ class Test(unittest.TestCase):
             asyncio.run(self.entry())
         self.assertEqual(self.lar.writes, [b.name for b in self.plan.blocks])
 
+    def test_offer_stop_before_first_send(self):
+        from dataclasses import replace
+        other = replace(self.plan, mode="ssh")
+        self.assertNotEqual(digest(other.data()), digest(self.plan.data()))
+        asyncio.run(self.entry(action="offer"))
+        leaf = self.plan.leaf("manifest")
+        args = SimpleNamespace(action="receive", manifest=self.root/leaf, approve=digest(self.plan.data()),
+                               minutes=5, reserve=0)
+        original = Local.put
+        async def stop_on_start(box, name, data):
+            await original(box, name, data)
+            if name == self.plan.leaf("home"):
+                (self.root/"STOP_LINK").touch()
+        with patch.object(Local, "put", stop_on_start), patch.object(link, "endpoints",
+                return_value={"tcp": NoRoute()}), self.assertRaisesRegex(Refused, "stopped"):
+            asyncio.run(link.run(args))
+        with self.assertRaisesRegex(Refused, "approved mode"):
+            asyncio.run(self.entry(ready=True))
+        with self.assertRaisesRegex(Refused, "task mode changed"):
+            stage(self.state, self.src, self.weights, self.box, self.plan.expires, mode="ssh")
+        self.assertFalse(self.lar.writes)
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        self.assertFalse((self.state/"sessions.jsonl").exists())
+
+    @standalone
+    def test_explicit_ssh_rejects_candidates(self):
+        with self.assertRaisesRegex(Refused, "only paired plans"):
+            asyncio.run(self.entry(action="offer"))
+        with self.assertRaisesRegex(Refused, "approved mode"):
+            asyncio.run(self.entry(paired=True))
+        self.assertFalse(self.lar.writes)
+        asyncio.run(self.entry(ready=True))
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def test_mode_required_on_resume(self):
+        asyncio.run(self.together())
+        with self.assertRaisesRegex(Refused, "approved mode"):
+            asyncio.run(self.entry(ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def delayed_corruption(self, paired):
+        asyncio.run(self.together() if paired else self.entry())
+        b = self.plan.blocks[1]
+        original = b.load(self.root)
+        (self.root/b.name).write_bytes(os.urandom(b.size))
+        with self.assertRaisesRegex(Refused, "ciphertext conflict"):
+            asyncio.run(self.entry(paired=paired, ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        self.assertIn("当前核对失败", self.panel())
+        with patch.object(self.lar, "verify_receipt", side_effect=AssertionError("inventory only")):
+            asyncio.run(self.entry(paired=paired))
+        self.assertIn("目录已核对，内容未复核", self.panel())
+        self.assertNotIn("本轮传输已完成", self.panel())
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        (self.root/b.name).write_bytes(original)
+        asyncio.run(self.entry(paired=paired, ready=True))
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertIn("本轮传输已完成", self.panel())
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def test_delayed_paired_finalize_detects_equal_length_damage(self):
+        self.delayed_corruption(True)
+
+    @standalone
+    def test_delayed_ssh_finalize_detects_equal_length_damage(self):
+        self.delayed_corruption(False)
+
+    @standalone
+    def test_finalize_covers_earlier_plan(self):
+        b = self.plan.blocks[0]
+        publish(self.root, b.name, b.load(self.src))
+        self.log(b, "ssh", 1.)
+        partial = stage(self.state, self.src, self.weights, self.box, self.plan.expires, mode="ssh")
+        self.assertEqual(partial.blocks, self.plan.blocks[1:])
+        self.lar = LocalLar(self.top, partial, Budget(partial, self.state))
+        self.lar.root, self.lar.writes, self.lar.cost, self.lar.lost = self.root, [], 0, False
+        asyncio.run(self.entry(plan=partial))
+        (self.root/b.name).write_bytes(os.urandom(b.size))
+        with self.assertRaisesRegex(Refused, "ciphertext conflict"):
+            asyncio.run(self.entry(plan=partial, ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        (self.root/b.name).write_bytes(b.load(self.src))
+        asyncio.run(self.entry(plan=partial, ready=True))
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertEqual(self.lar.writes, [partial.blocks[0].name])
+
+    @standalone
+    def test_content_check_unavailable_blocks_ready(self):
+        asyncio.run(self.entry())
+        with patch.object(self.lar, "verify_receipt", side_effect=OSError), self.assertRaises(OSError):
+            asyncio.run(self.entry(ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def test_live_finalize_verifies_on_receiver(self):
+        with patch.object(self.lar, "verify_receipt", side_effect=AssertionError("unneeded GET")):
+            asyncio.run(self.together(ready=True))
+        self.assertTrue((self.root/self.plan.leaf("verified")).exists())
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertFalse(list(self.lar.inbox.glob("*.bin")))
+
+    def test_live_verification_rejects_damage_after_finished(self):
+        verify = link.verify_peer
+        async def corrupt(*args):
+            b = self.plan.blocks[-1]
+            (self.root/b.name).write_bytes(os.urandom(b.size))
+            await verify(*args)
+        with patch.object(link, "verify_peer", corrupt), self.assertRaisesRegex(Refused, "content check failed"):
+            asyncio.run(self.together(ready=True))
+        self.assertFalse(audit(self.state)["ready_record"])
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def test_fresh_verification_only_plan_avoids_download(self):
+        asyncio.run(self.together())
+        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires, recheck=True)
+        self.assertEqual(fresh.blocks, self.plan.blocks)
+        asyncio.run(self.together(fresh, ready=True))
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertEqual(len(self.lar.writes), 2)
+        self.assertFalse(list(self.lar.inbox.glob("*.bin")))
+
+    @standalone
+    def test_panel_follows_current_inventory(self):
+        asyncio.run(self.entry())
+        self.assertIn("本轮传输已完成", self.panel())
+        previous = (self.state/"routes.jsonl").read_bytes()
+        b = self.plan.blocks[0]
+        (self.root/b.name).unlink()
+        with self.assertRaisesRegex(Refused, "confirmed block missing"):
+            asyncio.run(self.entry())
+        self.assertIn("当前核对失败", self.panel())
+        self.assertNotIn("本轮传输已完成", self.panel())
+        self.assertTrue((self.state/"routes.jsonl").read_bytes().startswith(previous))
+        publish(self.root, b.name, b.load(self.src))
+        asyncio.run(self.entry())
+        self.assertIn("目录已核对，内容未复核", self.panel())
+        self.assertNotIn("当前核对失败", self.panel())
+        asyncio.run(self.entry(ready=True))
+        self.assertIn("本轮传输已完成", self.panel())
+        self.assertEqual(len(self.lar.writes), 2)
+
+    @standalone
     def test_equal_length_source_change(self):
         asyncio.run(self.entry())
         original = (self.state/"blocks.json").read_bytes()
@@ -357,11 +520,12 @@ class Test(unittest.TestCase):
         self.assertEqual(len(original), len(updated))
         (self.state/"blocks.json").write_bytes(updated)
         with self.assertRaisesRegex(Refused, "source binding"):
-            stage(self.state, self.src, [(source, sha)], self.box, self.plan.expires)
+            stage(self.state, self.src, [(source, sha)], self.box, self.plan.expires, mode=self.mode)
         with self.assertRaisesRegex(Refused, "source binding"):
             asyncio.run(self.entry(ready=True))
         self.assertFalse((self.state/"ready.weights.json").exists())
 
+    @standalone
     def test_unbound_receipt(self):
         b = self.plan.blocks[0]
         (self.state/"out.jsonl").write_bytes(encode(dict(name=b.name, size=b.size, sha=b.sha,
@@ -388,12 +552,12 @@ class Test(unittest.TestCase):
         self.assertTrue(audit(self.state)["awaiting_finished"])
         self.assertIn("等待最终确认", panel())
         for paired in (False, True):
-            with self.assertRaisesRegex(Refused, "missing authenticated finished"):
+            with self.assertRaisesRegex(Refused, "missing authenticated finished" if paired else "approved mode"):
                 asyncio.run(self.entry(paired, True))
         with self.assertRaisesRegex(Refused, "missing authenticated finished"):
             asyncio.run(finalize(self.state, self.lar, self.office))
         self.assertFalse((self.state/"ready.weights.json").exists())
-        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires)
+        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires, mode=self.mode)
         self.assertEqual(fresh.blocks, self.plan.blocks)
         asyncio.run(self.together(fresh, ready=True))
         self.assertEqual(self.lar.writes, [b.name for b in self.plan.blocks])
@@ -403,7 +567,7 @@ class Test(unittest.TestCase):
 
     def test_paired_finalize_and_retry(self):
         asyncio.run(self.together())
-        asyncio.run(self.entry(ready=True))
+        asyncio.run(self.entry(paired=True, ready=True))
         self.assertTrue(audit(self.state)["ready_record"])
         self.assertEqual(len(self.lar.writes), 2)
 
@@ -413,7 +577,7 @@ class Test(unittest.TestCase):
         ledger.write_bytes(ledger.read_bytes().splitlines(keepends=True)[0])
         first = self.plan.blocks[0]
         (self.root/first.name).write_bytes(os.urandom(first.size))
-        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires)
+        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires, mode=self.mode)
         async def deny():
             sender = asyncio.create_task(self.together(fresh, ready=True))
             try:
@@ -436,6 +600,7 @@ class Test(unittest.TestCase):
         self.assertFalse((self.state/"ready.weights.json").exists())
         self.assertEqual(len(self.lar.writes), 2)
 
+    @standalone
     def test_changed_receipt_and_removed_session(self):
         asyncio.run(self.entry())
         ledger = self.state/"out.jsonl"
@@ -459,7 +624,7 @@ class Test(unittest.TestCase):
         with patch.object(self.lar, "command", after_first), patch.object(router, "PERMIT_SECONDS", 2):
             with self.assertRaises(TimeoutError):
                 asyncio.run(self.together())
-        with self.assertRaisesRegex(Refused, "fresh paired plan"):
+        with self.assertRaisesRegex(Refused, "approved mode"):
             asyncio.run(self.entry())
         self.assertEqual(self.lar.writes, [self.plan.blocks[0].name])
         self.assertFalse((self.root/self.plan.blocks[1].name).exists())
@@ -476,7 +641,7 @@ class Test(unittest.TestCase):
     def test_no_unpaired_downgrade(self):
         with patch.object(router, "negotiate", side_effect=TimeoutError), self.assertRaises(TimeoutError):
             asyncio.run(self.entry(paired=True))
-        with self.assertRaisesRegex(Refused, "fresh paired plan"):
+        with self.assertRaisesRegex(Refused, "approved mode"):
             asyncio.run(self.entry())
         self.assertFalse(self.lar.writes)
 
@@ -501,15 +666,16 @@ class Test(unittest.TestCase):
         self.assertFalse(self.lar.writes)
         self.assertTrue((self.root/self.plan.leaf("retired")).exists())
 
+    @standalone
     def test_resume(self):
         b = self.plan.blocks[0]
         publish(self.root,b.name,b.load(self.src))
         self.log(b,"ssh",1.)
-        p = stage(self.state,self.src,self.weights,self.box,int(time.time())+100)
+        p = stage(self.state,self.src,self.weights,self.box,int(time.time())+100,mode=self.mode)
         self.assertEqual(p.blocks,self.plan.blocks[1:])
         asyncio.run(self.send({}, {b.name:b.sha}))
         self.assertEqual(self.lar.writes,[self.plan.blocks[1].name])
-        self.assertIsNone(stage(self.state,self.src,self.weights,self.box,int(time.time())+100))
+        self.assertIsNone(stage(self.state,self.src,self.weights,self.box,int(time.time())+100,mode=self.mode))
 
     def test_binding(self):
         a,b = Session(self.plan),Session(self.plan)
@@ -522,6 +688,7 @@ class Test(unittest.TestCase):
         with self.assertRaises(InvalidTag):
             b.unwrap("sender-offer",data[:-1]+bytes([data[-1]^1]))
 
+    @standalone
     def test_interlock(self):
         with single_writer(self.state), self.assertRaises(OSError), single_writer(self.state):
             pass
@@ -529,6 +696,7 @@ class Test(unittest.TestCase):
         with self.assertRaises(Refused):
             asyncio.run(self.send({}))
 
+    @standalone
     def test_boundaries(self):
         for own,peer in [("0.0.0.0","10.0.0.2"),("10.0.0.1","1.1.1.1"),("::","::1")]:
             with self.assertRaises(Refused):
@@ -541,6 +709,7 @@ class Test(unittest.TestCase):
         with self.assertRaises(Refused):
             asyncio.run(self.send({}))
 
+    @standalone
     def test_wrong_lease(self):
         with patch.object(self.lar,"command",return_value="OK ONLINE mTLS 1.3 until 2020-01-01 00:00:00"):
             with self.assertRaises(Refused):

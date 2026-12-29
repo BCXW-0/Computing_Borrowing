@@ -19,6 +19,10 @@ def save_plan(state, plan, source, budget):
     # Keep the source digest local. Only the ciphertext manifest is offered to the peer.
     raw = plan.data()
     check(digest(read(state/"blocks.json", 2*MIB)) == source, "source changed")
+    policy = state/"task-mode.json"
+    if not policy.exists():
+        publish(state, policy.name, encode([source, plan.mode]), budget.left)
+    check(read(policy, 512) == encode([source, plan.mode]), "task mode changed")
     publish(state, f"source-{plan.run}.json", encode([source, digest(raw)]), budget.left)
     publish(state, plan.leaf("manifest"), raw, budget.left)
 
@@ -45,6 +49,8 @@ class Sessions:
         binding = self.state/f"source-{plan.run}.json"
         check(binding.exists() and read(binding, 512) == encode([self.source, digest(plan.data())]),
               "missing or changed source binding")
+        check(read(self.state/"task-mode.json", 512) == encode([self.source, plan.mode]),
+              "task mode changed")
 
     def apply(self, plan, event):
         self.validate(plan)
@@ -56,7 +62,7 @@ class Sessions:
             self.pending.clear()
             self.active = None
             return
-        check(mode in ("ssh", "paired") and plan.run not in self.runs, "session reuse")
+        check(mode == plan.mode and plan.run not in self.runs, "session mode or reuse")
         if self.pending:
             check(mode == "paired" and self.pending.items() <= blocks.items(),
                   "fresh paired plan must cover unconfirmed session")

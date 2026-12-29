@@ -70,7 +70,26 @@ $replyPattern='^'+[regex]::Escape($stem)+'\.(r[a-f0-9]{12}\.jlg|(cpu|cuda)\.jsb|
 if($LocalOnly -or $IncludeCached -or $Action -notin 'Send','List'){
     # Include saved packets and completed GETs even when the remote copy has gone.
     $cached=@{}
-    foreach($entry in Get-JieSuanDownloads){$cached[$entry.file]=$entry.bytes}
+    $downloads=@(Get-JieSuanDownloads)
+    foreach($entry in $downloads){$cached[$entry.file]=$entry.bytes}
+    # A successful GET can leave only an Inbox file if the process exited before journaling.
+    # Check every matching packet before accepting any result or requesting a new download.
+    $inbox=Join-Path $ChannelDir 'Inbox'
+    if(Test-Path -LiteralPath $inbox){
+        $inboxInfo=Get-Item -LiteralPath $inbox -Force
+        if(!$inboxInfo.PSIsContainer -or $inboxInfo.Attributes -band [IO.FileAttributes]::ReparsePoint){
+            throw 'Invalid Inbox.'
+        }
+        foreach($packet in Get-ChildItem -LiteralPath $inbox -File -Force -Filter "$stem.*"){
+            if($packet.Name -cnotmatch $replyPattern){continue}
+            $proof=@($downloads | Where-Object {$_.file -ceq $packet.Name})
+            if($proof.Count -ne 1){throw 'Missing or ambiguous Inbox download receipt. Inspect before retrying.'}
+            $limit=if($packet.Extension -ceq '.jsb'){40000}elseif($packet.Extension -ceq '.jlg'){16384}else{581632}
+            if($packet.Length -le 412 -or $packet.Length -gt $limit){throw 'Unexpected Inbox packet length.'}
+            Confirm-JieSuanPacket $packet.FullName $proof[0] $packet.Length
+            $cached[$packet.Name]=$packet.Length
+        }
+    }
     foreach($packet in Get-ChildItem -LiteralPath $root -File -Filter "$stem.*"){
         if($packet.Name -cmatch $replyPattern){$cached[$packet.Name]=$packet.Length}
     }

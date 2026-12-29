@@ -121,8 +121,10 @@ class Plan:
     run: str
     expires: int
     blocks: tuple[Block, ...]
+    mode: str
 
     def __post_init__(self):
+        check(self.mode in ("paired", "ssh"), "authorization mode")
         check(re.fullmatch("JS24M-[0-9a-f]{8}", self.tag) and re.fullmatch("[0-9a-f]{16}", self.run)
               and type(self.expires) is int and 1 <= len(self.blocks) <= 1024, "scope")
         check(len({b.name for b in self.blocks}) == len(self.blocks), "duplicates")
@@ -131,16 +133,22 @@ class Plan:
                   and 28 < b.size <= LIMIT and re.fullmatch("[0-9a-f]{64}", b.sha), "entry")
 
     def data(self):
-        return encode(["js24-up-2", self.tag, self.run, self.expires,
+        return encode(["js24-up-3", self.tag, self.run, self.expires, self.mode,
                        [[b.name, b.size, b.sha] for b in self.blocks]])
 
     @classmethod
     def parse(cls, raw):
         check(len(raw) <= 192 * 1024, "large manifest")
-        version, tag, run, expires, rows = json.loads(raw)
-        plan = cls(tag, run, expires, tuple(Block(*r) for r in rows))
-        check(version == "js24-up-2" and raw == plan.data(), "manifest")
+        fields = json.loads(raw)
+        check(type(fields) is list and len(fields) == 6 and fields[0] == "js24-up-3",
+              "manifest version; prepare a new task")
+        _, tag, run, expires, mode, rows = fields
+        plan = cls(tag, run, expires, tuple(Block(*r) for r in rows), mode)
+        check(raw == plan.data(), "manifest")
         return plan
+
+    def check_paths(self, paths):
+        check(bool(paths) == (self.mode == "paired"), "candidates do not match approved mode")
 
     def leaf(self, kind):
         check(re.fullmatch("[a-z0-9-]{1,32}", kind))
