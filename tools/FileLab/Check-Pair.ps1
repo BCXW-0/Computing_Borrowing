@@ -20,6 +20,7 @@ try{
     if($LASTEXITCODE -ne 0){throw 'Local pair check failed.'}
     & python .\tools\TwinLab\verify_results.py "$folder\results-cpu" 4
     if($LASTEXITCODE -ne 0){throw 'Independent output check failed.'}
+    & .\tests\FileLabReceive.ps1 -Folder $folder
     if($LocalCuda){
         & python .\tools\TwinLab\verify_results.py "$folder\results-cuda" 4
         if($LASTEXITCODE -ne 0){throw 'Local CUDA verification failed.'}

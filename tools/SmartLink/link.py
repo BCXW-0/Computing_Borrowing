@@ -4,7 +4,6 @@ import asyncio
 import datetime
 import json
 import logging
-import os
 from pathlib import Path
 import sys
 import time
@@ -13,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct import Path as Direct, loop_factory
 from mailbox_link import Lar, Local
 from model import Budget, Plan, check, digest, directory, encode, publish, read, single_writer
-from receipts import audit, history
+from receipts import append_record, audit, history
 from router import provide, transfer
 
 
@@ -31,34 +30,45 @@ def endpoints(args):
     return result
 
 
-def journal(state, row, route, seconds):
+def journal(sessions, plan, row, route, seconds):
+    mode, blocks = sessions.runs[plan.run]
+    check(blocks.get(row.name) == row, "unexpected block")
     item = dict(at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                manifest=sessions.source, run=plan.run, mode=mode,
                 name=row.name, size=row.size, sha=row.sha, via=route, seconds=round(seconds, 6))
     if route in ("recovered", "readback"):
         item["recovered"] = True
-    with (state/"out.jsonl").open("ab") as out:
-        out.write(encode(item) + b"\n")
-        out.flush()
-        os.fsync(out.fileno())
+    append_record(sessions.state/"out.jsonl", item)
+
+
+async def check_inventory(lar, rows):
+    items = await lar.inventory()
+    check(all(items.get(n) == r["size"] for n, r in rows.items()), "confirmed block missing or changed")
 
 
 async def finalize(state, lar, budget):
     # The application still authenticates each blob and the assembled weights before loading.
     budget.left()
-    tag, expected, rows, sha = history(state)
+    tag, expected, rows, sessions = history(state)
+    sessions.validate(lar.plan)
+    check(not sessions.pending, "missing authenticated finished")
     check(not any(g.get("synthetic") for g in json.loads(read(state/"blocks.json",2<<20))),
           "measurement only")
     check(tag == lar.plan.tag and set(expected) == set(rows), "incomplete receipts")
-    items = await lar.inventory()
-    check(all(items.get(n) == size+28 for n,(size,_) in expected.items()), "incomplete cache")
-    budget.left()
+    await check_inventory(lar, rows)
+
+    def before_publish():
+        budget.left()
+        check(digest(read(state/"blocks.json", 2<<20)) == sessions.source, "source changed")
+
+    before_publish()
     path = state/"ready.weights.json"
     if path.exists():
         check(audit(state)["ready_record"], "ready")
     else:
         proof = dict(stamp=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-                     count=len(rows), manifest=sha, first_four_waiting=False)
-        publish(state, path.name, encode(proof), budget.left)
+                     count=len(rows), manifest=sessions.source, first_four_waiting=False)
+        publish(state, path.name, encode(proof), before_publish)
 
 
 def trace(state):
@@ -93,18 +103,14 @@ async def run(args):
     state = directory(args.state)
     budget = Budget(plan, state, args.minutes*60, args.reserve*60)
     with single_writer(state):
-        tag, expected, rows, _ = history(state)
+        tag, expected, rows, sessions = history(state)
         check(tag == plan.tag, "task")
+        sessions.validate(plan)
         allowed = {row.name for row in plan.blocks}
         for row in plan.blocks:
             check(row.name in expected and row.size == expected[row.name][0]+28, "sealed block")
         known = {n: r["sha"] for n, r in rows.items() if n in allowed}
         check(all(b.name not in known or known[b.name] == b.sha for b in plan.blocks), "receipt")
-        if len(known) == len(plan.blocks):
-            report({"remaining_blocks": 0, "action": "no_upload"})
-            if getattr(args, "finalize", False):
-                await finalize(state, Lar(directory(args.channel), plan, budget), budget)
-            return
         lar = Lar(directory(args.channel), plan, budget)
         if args.action == "offer":
             items = await lar.inventory()
@@ -116,8 +122,28 @@ async def run(args):
             report({"manifest": name, "approval_sha256": digest(raw)})
             return
         paths = endpoints(args)
-        await transfer(plan, lar, paths, lar.src, budget, known,
-                       lambda *values: journal(state, *values), trace(state))
+        if rows:
+            await check_inventory(lar, rows)
+        fresh_pair = paths and plan.run not in sessions.runs and sessions.pending
+        if len(known) == len(plan.blocks) and not fresh_pair:
+            if args.finalize:
+                await finalize(state, lar, budget)
+            check(not sessions.pending, "missing authenticated finished; re-pair with fresh plan")
+            report({"remaining_blocks": 0, "action": "no_upload"})
+            return
+        if plan.run in sessions.runs:
+            check(not paths and not sessions.pending and sessions.runs[plan.run][0] == "ssh",
+                  "fresh paired plan required")
+        else:
+            sessions.record(plan, "paired" if paths else "ssh")
+        emit = trace(state)
+        finished = await transfer(plan, lar, paths, lar.src, budget, known,
+                                  lambda *values: journal(sessions, plan, *values), emit)
+        budget.left()
+        if paths:
+            check(finished is True, "missing authenticated finished")
+            sessions.record(plan, "finished")
+        emit({"confirmed": True, "remaining_bytes": 0})
         if args.finalize:
             await finalize(state, lar, budget)
 

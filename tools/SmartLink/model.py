@@ -131,7 +131,7 @@ class Plan:
                   and 28 < b.size <= LIMIT and re.fullmatch("[0-9a-f]{64}", b.sha), "entry")
 
     def data(self):
-        return encode(["js24-up-1", self.tag, self.run, self.expires,
+        return encode(["js24-up-2", self.tag, self.run, self.expires,
                        [[b.name, b.size, b.sha] for b in self.blocks]])
 
     @classmethod
@@ -139,7 +139,7 @@ class Plan:
         check(len(raw) <= 192 * 1024, "large manifest")
         version, tag, run, expires, rows = json.loads(raw)
         plan = cls(tag, run, expires, tuple(Block(*r) for r in rows))
-        check(version == "js24-up-1" and raw == plan.data(), "manifest")
+        check(version == "js24-up-2" and raw == plan.data(), "manifest")
         return plan
 
     def leaf(self, kind):

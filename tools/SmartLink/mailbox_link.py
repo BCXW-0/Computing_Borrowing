@@ -42,6 +42,9 @@ class Lar:
         self.outgoing = {plan.leaf(k) for k in ("sender", "sender-offer", "end", "fence",
                          "sample-0", "sample-1", "sample-2", "sample-3", "manifest")}
         self.incoming = {plan.leaf(k) for k in ("home", "home-offer", "finished", "retired")}
+        for i in range(len(plan.blocks)):
+            self.outgoing.add(plan.leaf(f"ask-{i}"))
+            self.incoming.add(plan.leaf(f"grant-{i}"))
         self.seen = {}
         self.used = set()
         self.serial = asyncio.Lock()
@@ -56,18 +59,20 @@ class Lar:
             raise OSError("LAR unavailable")
         return result.stdout.decode("utf8").strip()
 
-    def invoke(self, *args):
+    def invoke(self, *args, dispatch_by=None):
         status = self.command("status")
         prefix = "OK ONLINE mTLS 1.3 until "
         check(status.startswith(prefix), "pair unavailable")
         expire = datetime.datetime.fromisoformat(status[len(prefix):]).timestamp()
         check(expire > time.time() and expire >= self.plan.expires, "LAR lease")
         self.budget.left()
+        if dispatch_by is not None:
+            check(time.monotonic() < dispatch_by, "provider permit expired")
         return self.command(*args)
 
-    async def call(self, *args):
+    async def call(self, *args, dispatch_by=None):
         async with self.serial:
-            return await asyncio.to_thread(self.invoke, *args)
+            return await asyncio.to_thread(self.invoke, *args, dispatch_by=dispatch_by)
 
     async def inventory(self):
         lines = (await self.call("list", self.remote)).splitlines()
@@ -82,7 +87,7 @@ class Lar:
         self.seen = sizes
         return sizes
 
-    async def put(self, name, data):
+    async def put(self, name, data, *, dispatch_by=None):
         check(name not in self.used, "duplicate attempt")
         if name in self.expected:
             self.expected[name].verify(data)
@@ -91,7 +96,8 @@ class Lar:
             check(name in self.outgoing and len(data) <= PROBE, "scope")
             publish(self.src, name, data, self.budget.left)
         self.used.add(name)
-        result = await self.call("put", self.plan.tag+"\\"+name, self.remote+"\\"+name)
+        result = await self.call("put", self.plan.tag+"\\"+name, self.remote+"\\"+name,
+                                 dispatch_by=dispatch_by)
         check(result == f"OK {len(data)} bytes SHA256 {digest(data).upper()}", "LAR receipt")
 
     async def get_manifest(self):

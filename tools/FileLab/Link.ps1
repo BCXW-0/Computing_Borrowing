@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory)][string]$Folder,
     [Parameter(Mandatory)][string]$ChannelDir,
-    [Parameter(Mandatory)][ValidateSet('Send','List','CPU','CUDA','Render','Logs','Finish')][string]$Action
+    [Parameter(Mandatory)][ValidateSet('Send','List','CPU','CUDA','Render','Logs','Finish')][string]$Action,
+    [switch]$LocalOnly,
+    [switch]$IncludeCached
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -13,6 +15,7 @@ $remote='TEMP(Data transmission)'
 $requests=@(Get-ChildItem -LiteralPath $root -File -Filter 'JieSuan24-*.jsq')
 if($requests.Count -ne 1){throw 'Start Owner.exe --owner and wait for its request.'}
 $stem=$requests[0].BaseName
+if($LocalOnly -and $Action -in 'Send','Finish'){throw 'Local review only.'}
 if($stem -cnotmatch '^JieSuan24-[0-9A-F]{20}$' -or
     $stem -cne ('JieSuan24-'+(Get-FileHash -LiteralPath $requests[0].FullName).Hash.Substring(0,20))){throw 'Request identity mismatch.'}
 if($Action -eq 'Finish'){
@@ -43,10 +46,40 @@ function Write-JieSuanTransfer([string]$op,[string]$leaf,[string]$file,[int]$cap
     Add-Content -LiteralPath (Join-Path $root 'transfers.jsonl') -Value $json -Encoding ascii
     $json
 }
-Test-JieSuanSession
-$items=@(& $lar list $remote 2>&1)
-if($LASTEXITCODE -ne 0){throw 'Cannot verify remote directory.'}
-$entries=@($items|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.[a-z0-9.]+$')})
+function Get-JieSuanDownloads {
+    $records=Join-Path $root 'transfers.jsonl'
+    if(Test-Path -LiteralPath $records){
+        Get-Content -LiteralPath $records | ForEach-Object {$_ | ConvertFrom-Json} |
+            Where-Object {$_.op -ceq 'get' -and $_.file -cmatch $replyPattern}
+    }
+}
+function Confirm-JieSuanPacket($path,$receipt,$length){
+    $item=Get-Item -LiteralPath $path
+    if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       $item.Length -ne $length -or $receipt.bytes -ne $length -or
+       (Get-FileHash -LiteralPath $path).Hash -cne $receipt.sha256){throw 'Return packet evidence mismatch.'}
+}
+$entries=@()
+if(!$LocalOnly){
+    Test-JieSuanSession
+    $items=@(& $lar list $remote 2>&1)
+    if($LASTEXITCODE -ne 0){throw 'Cannot verify remote directory.'}
+    $entries=@($items|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.[a-z0-9.]+$')})
+}
+$replyPattern='^'+[regex]::Escape($stem)+'\.(r[a-f0-9]{12}\.jlg|(cpu|cuda)\.jsb|render\.jri)$'
+if($LocalOnly -or $IncludeCached -or $Action -notin 'Send','List'){
+    # Include saved packets and completed GETs even when the remote copy has gone.
+    $cached=@{}
+    foreach($entry in Get-JieSuanDownloads){$cached[$entry.file]=$entry.bytes}
+    foreach($packet in Get-ChildItem -LiteralPath $root -File -Filter "$stem.*"){
+        if($packet.Name -cmatch $replyPattern){$cached[$packet.Name]=$packet.Length}
+    }
+    foreach($leaf in $cached.Keys){
+        if(!@($entries | Where-Object {($_ -split '\s+')[2] -ceq $leaf}).Count){
+            $entries+="F $($cached[$leaf]) $leaf"
+        }
+    }
+}
 if($Action -eq 'List'){$entries;return}
 if($Action -eq 'Send'){
     if($entries.Count){throw 'A matching transfer exists. Check before retrying.'}
@@ -73,22 +106,35 @@ foreach($row in $rows){
     $leaf=$columns[2]
     $dst=Join-Path $root $leaf
     $file=Join-Path (Join-Path $ChannelDir 'Inbox') $leaf
-    if(!(Test-Path -LiteralPath $dst)){
+    $download=@(Get-JieSuanDownloads | Where-Object {$_.file -ceq $leaf})
+    if(!$download.Count -and !(Test-Path -LiteralPath $dst) -and !(Test-Path -LiteralPath $file) -and !$LocalOnly){
         Write-JieSuanTransfer 'get' $leaf $file $cap
-        [IO.File]::Copy($file,"$dst.partial",$false)
-        if((Get-FileHash -LiteralPath "$dst.partial").Hash -cne (Get-FileHash -LiteralPath $file).Hash){throw 'Readback mismatch.'}
+        $download=@(Get-JieSuanDownloads | Where-Object {$_.file -ceq $leaf})
+    }
+    if($download.Count -ne 1){throw 'Missing or ambiguous download receipt. Inspect before retrying.'}
+    if(!(Test-Path -LiteralPath $dst)){
+        Confirm-JieSuanPacket $file $download[0] $columns[1]
+        if(!(Test-Path -LiteralPath "$dst.partial")){[IO.File]::Copy($file,"$dst.partial",$false)}
+        Confirm-JieSuanPacket "$dst.partial" $download[0] $columns[1]
         [IO.File]::Move("$dst.partial",$dst)
     }
+    Confirm-JieSuanPacket $dst $download[0] $columns[1]
     if($Action -in 'Logs','Render'){
         $plain=if($Action -eq 'Render'){'render.u16'}else{$leaf.Substring($stem.Length+1)+'.txt'}
         $hash=(Get-FileHash -LiteralPath $dst).Hash
         $proof='^RECEIVED '+[regex]::Escape($plain)+' bytes='+$columns[1]+' SHA256='+$hash+'$'
         for($i=0;$i -lt 60;$i++){
-            $ok=@(Get-Content -LiteralPath (Join-Path $root 'owner.log')|Where-Object {$_ -cmatch $proof})
-            if($ok.Count -eq 1){break}
+            $lines=@(Get-Content -LiteralPath (Join-Path $root 'owner.log'))
+            $ok=@($lines|Where-Object {$_ -cmatch $proof})
+            if($ok.Count -or @($lines -cmatch '^END ').Count){break}
             Start-Sleep -Milliseconds 200
         }
         if($ok.Count -ne 1){throw 'Private return not confirmed by the receiver.'}
+        $output=Get-Item -LiteralPath (Join-Path $root $plain)
+        $size=if($Action -eq 'Render'){573440}else{[long]$columns[1]-412}
+        if($output.Length -ne $size -or $output.Attributes -band [IO.FileAttributes]::ReparsePoint){
+            throw 'Incomplete decrypted output.'
+        }
         Write-Output "Received and decrypted $plain"
     }
 }

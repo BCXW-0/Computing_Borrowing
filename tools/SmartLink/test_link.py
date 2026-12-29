@@ -10,17 +10,21 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
+from contextlib import redirect_stdout
+import io
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from direct import Path as Lane, Session, loop_factory
 from link import journal, finalize
+import link
 from aioice import stun
 from mailbox_link import Local, Lar
 from model import *
 import router
-from receipts import audit
+from receipts import audit, history
 from stage import stage
 from sample import prepare
 
@@ -64,6 +68,14 @@ class LocalLar(Lar):
         return f"OK {len(data)} bytes SHA256 {digest(data).upper()}"
 
 
+class NoRoute:
+    async def gather(self, client):
+        return None
+
+    async def close(self):
+        pass
+
+
 class Test(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -89,6 +101,7 @@ class Test(unittest.TestCase):
         self.weights = [(source, digest(raw))]
         plan = stage(self.state, self.src, self.weights, self.box, int(time.time())+600)
         self.plan = Plan.parse(plan.data())
+        self.sessions = history(self.state)[3]
         self.office = Budget(plan,self.state)
         self.home = Budget(plan,self.root)
         self.lar = LocalLar(self.top, plan, self.office)
@@ -96,33 +109,42 @@ class Test(unittest.TestCase):
         self.local = Local(self.root,self.home)
 
     def log(self, row, via, secs):
-        journal(self.state, row, via, secs)
+        if not self.sessions.runs:
+            self.sessions.record(self.plan, "ssh")
+        journal(self.sessions, self.plan, row, via, secs)
 
-    def send(self, paths, known=None):
-        return router.transfer(self.plan,self.lar,paths,self.src,self.office,known or {},self.log,
-                               self.reports.append)
+    async def send(self, paths, known=None):
+        if not self.sessions.runs:
+            self.sessions.record(self.plan, "paired" if paths else "ssh")
+        if await router.transfer(self.plan,self.lar,paths,self.src,self.office,known or {},self.log,
+                                 self.reports.append):
+            self.sessions.record(self.plan, "finished")
 
     async def pair(self, kinds, fault="", timeout=35, reflector=None):
         def paths():
             return {k:Lane(k,*([("::1" if k=="ipv6" else "127.0.0.1")]*2),
                            stun=reflector if k=="ice" else None,loop=True) for k in kinds}
         original = router.request
-        async def request(pipe, op, index, data, limit):
+        async def request(pipe, op, index, data, limit, *args):
             if op == b"B" and index == 0 and fault == "missing":
                 raise OSError("lost before body")
-            await original(pipe, op, index, data, limit)
+            await original(pipe, op, index, data, limit, *args)
             if op == b"B" and index == 0 and fault == "lost":
                 raise OSError("ack lost")
         with patch.object(router,"request",request), patch.object(router,"POLL",.03):
-            pair = asyncio.gather(router.provide(self.plan,self.local,paths(),self.root,self.home),
-                                  self.send(paths()))
-            result = await asyncio.wait_for(pair,timeout)
+            provider = asyncio.create_task(router.provide(self.plan,self.local,paths(),self.root,self.home))
+            try:
+                await asyncio.wait_for(self.send(paths()), timeout)
+                committed = await asyncio.wait_for(provider, 5)
+            finally:
+                provider.cancel()
+                await asyncio.gather(provider, return_exceptions=True)
         for i,b in enumerate(self.plan.blocks):
             data = b.load(self.root)
             self.assertEqual(self.box.decrypt(data[:12],data[12:],b.name.encode()),self.data[i])
         self.assertFalse(list(self.root.glob("*.partial")))
         self.assertEqual(audit(self.state)["remaining_bytes"],0)
-        return result[0]
+        return committed
 
     def test_select(self):
         s = Selector()
@@ -158,8 +180,10 @@ class Test(unittest.TestCase):
         budget=Budget(plan,state)
         lar=LocalLar(self.top,plan,budget)
         lar.root,lar.writes,lar.cost,lar.lost=dst,[],0,False
+        sessions = history(state)[3]
+        sessions.record(plan, "ssh")
         asyncio.run(router.transfer(plan,lar,{},lar.src,budget,{},
-                    lambda *values:journal(state,*values)))
+                    lambda *values:journal(sessions,plan,*values)))
         self.assertEqual(audit(state)["remaining_bytes"],0)
         with self.assertRaises(Refused):
             asyncio.run(finalize(state,lar,budget))
@@ -285,6 +309,197 @@ class Test(unittest.TestCase):
         with self.assertRaises(Refused):
             asyncio.run(self.send({}, {b.name:b.sha}))
         self.assertEqual(self.lar.writes,[])
+
+    async def entry(self, paired=False, ready=False, plan=None):
+        plan = plan or self.plan
+        args = SimpleNamespace(action="send", manifest=self.state/plan.leaf("manifest"),
+                               approve=digest(plan.data()), minutes=5, reserve=0,
+                               state=self.state, channel=self.top, finalize=ready)
+        paths = {"tcp": NoRoute()} if paired else {}
+        with patch.object(link, "Lar", return_value=self.lar), patch.object(link, "endpoints",
+                return_value=paths), redirect_stdout(io.StringIO()):
+            await link.run(args)
+
+    async def together(self, plan=None, ready=False):
+        plan = plan or self.plan
+        if plan is not self.plan:
+            old = self.lar
+            self.lar = LocalLar(self.top, plan, Budget(plan, self.state))
+            self.lar.root, self.lar.writes, self.lar.cost, self.lar.lost = self.root, old.writes, 0, False
+        with patch.object(router, "POLL", .02):
+            provider = asyncio.create_task(router.provide(plan, self.local, {"tcp": NoRoute()},
+                                                           self.root, self.home))
+            try:
+                await self.entry(True, ready, plan)
+                await asyncio.wait_for(provider, 5)
+            finally:
+                provider.cancel()
+                await asyncio.gather(provider, return_exceptions=True)
+
+    def test_send_entry_rechecks_all_receipts(self):
+        asyncio.run(self.entry())
+        asyncio.run(self.entry())
+        for b in self.plan.blocks:
+            (self.root/b.name).unlink()
+        with self.assertRaisesRegex(Refused, "confirmed block missing"):
+            asyncio.run(self.entry())
+        self.assertEqual(self.lar.writes, [b.name for b in self.plan.blocks])
+
+    def test_equal_length_source_change(self):
+        asyncio.run(self.entry())
+        original = (self.state/"blocks.json").read_bytes()
+        source = self.weights[0][0]
+        changed = os.urandom(len(self.data[0]))
+        source.write_bytes(changed + self.data[1])
+        sha = digest(source.read_bytes())
+        updated = original.replace(self.weights[0][1].encode(), sha.encode()).replace(
+            digest(self.data[0]).encode(), digest(changed).encode())
+        self.assertEqual(len(original), len(updated))
+        (self.state/"blocks.json").write_bytes(updated)
+        with self.assertRaisesRegex(Refused, "source binding"):
+            stage(self.state, self.src, [(source, sha)], self.box, self.plan.expires)
+        with self.assertRaisesRegex(Refused, "source binding"):
+            asyncio.run(self.entry(ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+
+    def test_unbound_receipt(self):
+        b = self.plan.blocks[0]
+        (self.state/"out.jsonl").write_bytes(encode(dict(name=b.name, size=b.size, sha=b.sha,
+                                                         via="ssh", seconds=1)) + b"\n")
+        with self.assertRaisesRegex(Refused, "unbound"):
+            asyncio.run(self.entry(ready=True))
+        self.assertFalse(self.lar.writes)
+
+    def test_lost_finished_requires_fresh_paired_confirmation(self):
+        from datetime import datetime
+        from rates import route_panel
+        original = router.receive
+        async def lose(box, session, plan, name, budget, *args):
+            result = await original(box, session, plan, name, budget, *args)
+            if name == "finished":
+                raise TimeoutError
+            return result
+        def panel():
+            events = [json.loads(s) for s in (self.state/"routes.jsonl").read_bytes().splitlines()]
+            return route_panel(events, datetime.now().astimezone())
+        with patch.object(router, "receive", lose), self.assertRaises(TimeoutError):
+            asyncio.run(self.together(ready=True))
+        self.assertEqual(audit(self.state)["confirmed"], 2)
+        self.assertTrue(audit(self.state)["awaiting_finished"])
+        self.assertIn("等待最终确认", panel())
+        for paired in (False, True):
+            with self.assertRaisesRegex(Refused, "missing authenticated finished"):
+                asyncio.run(self.entry(paired, True))
+        with self.assertRaisesRegex(Refused, "missing authenticated finished"):
+            asyncio.run(finalize(self.state, self.lar, self.office))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires)
+        self.assertEqual(fresh.blocks, self.plan.blocks)
+        asyncio.run(self.together(fresh, ready=True))
+        self.assertEqual(self.lar.writes, [b.name for b in self.plan.blocks])
+        self.assertIn("本轮传输已完成", panel())
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertFalse(audit(self.state)["awaiting_finished"])
+
+    def test_paired_finalize_and_retry(self):
+        asyncio.run(self.together())
+        asyncio.run(self.entry(ready=True))
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def test_reconfirmation_checks_existing_ciphertext(self):
+        asyncio.run(self.together())
+        ledger = self.state/"sessions.jsonl"
+        ledger.write_bytes(ledger.read_bytes().splitlines(keepends=True)[0])
+        first = self.plan.blocks[0]
+        (self.root/first.name).write_bytes(os.urandom(first.size))
+        fresh = stage(self.state, self.src, self.weights, self.box, self.plan.expires)
+        async def deny():
+            sender = asyncio.create_task(self.together(fresh, ready=True))
+            try:
+                await asyncio.wait_for(rejected.wait(), 5)
+                self.assertFalse((self.root/fresh.leaf("finished")).exists())
+            finally:
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+        rejected = asyncio.Event()
+        original = router.Sink.state
+        def verify(sink, index):
+            try:
+                return original(sink, index)
+            except Refused:
+                rejected.set()
+                raise
+        with patch.object(router.Sink, "state", verify):
+            asyncio.run(deny())
+        self.assertTrue(audit(self.state)["awaiting_finished"])
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        self.assertEqual(len(self.lar.writes), 2)
+
+    def test_changed_receipt_and_removed_session(self):
+        asyncio.run(self.entry())
+        ledger = self.state/"out.jsonl"
+        original = ledger.read_bytes()
+        ledger.write_bytes(original.replace(self.plan.blocks[0].sha.encode(), b"0"*64))
+        with self.assertRaisesRegex(Refused, "receipt binding"):
+            asyncio.run(self.entry(ready=True))
+        ledger.write_bytes(original)
+        (self.state/"sessions.jsonl").unlink()
+        with self.assertRaisesRegex(Refused, "unbound"):
+            asyncio.run(self.entry(ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+
+    def revoked(self, stop):
+        original = self.lar.command
+        def after_first(*args):
+            result = original(*args)
+            if args[0] == "put" and args[1].endswith(self.plan.blocks[0].name):
+                stop()
+            return result
+        with patch.object(self.lar, "command", after_first), patch.object(router, "PERMIT_SECONDS", 2):
+            with self.assertRaises(TimeoutError):
+                asyncio.run(self.together())
+        with self.assertRaisesRegex(Refused, "fresh paired plan"):
+            asyncio.run(self.entry())
+        self.assertEqual(self.lar.writes, [self.plan.blocks[0].name])
+        self.assertFalse((self.root/self.plan.blocks[1].name).exists())
+
+    def test_stop_after_first_relay_block(self):
+        self.revoked(lambda: (self.root/"STOP_LINK").touch())
+
+    def test_provider_expiry_after_first_relay_block(self):
+        self.revoked(lambda: setattr(self.home, "end", 0))
+
+    def test_provider_offline_after_first_relay_block(self):
+        self.revoked(lambda: setattr(self.local, "arrived", lambda _: False))
+
+    def test_no_unpaired_downgrade(self):
+        with patch.object(router, "negotiate", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            asyncio.run(self.entry(paired=True))
+        with self.assertRaisesRegex(Refused, "fresh paired plan"):
+            asyncio.run(self.entry())
+        self.assertFalse(self.lar.writes)
+
+    def test_expired_grant_before_lar_put(self):
+        b = self.plan.blocks[0]
+        with self.assertRaisesRegex(Refused, "permit expired"):
+            asyncio.run(self.lar.put(b.name, b.load(self.src), dispatch_by=time.monotonic()-1))
+        self.assertFalse(self.lar.writes)
+
+    def test_stop_after_fence(self):
+        self.lar.cost = .30
+        original = router.retire
+        async def stop(*args):
+            result = await original(*args)
+            (self.root/"STOP_LINK").touch()
+            return result
+        async def run():
+            with patch.object(router, "retire", stop), patch.object(router, "PERMIT_SECONDS", 2):
+                with self.assertRaises(TimeoutError):
+                    await self.pair(["tcp"], "missing")
+        asyncio.run(run())
+        self.assertFalse(self.lar.writes)
+        self.assertTrue((self.root/self.plan.leaf("retired")).exists())
 
     def test_resume(self):
         b = self.plan.blocks[0]

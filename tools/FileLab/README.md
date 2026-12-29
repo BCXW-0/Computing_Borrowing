@@ -51,7 +51,11 @@ python .\tools\FileLab\verify_field.py $folder
 
 CPU 用 `-Device CPU`。重复调用 Logs 只收取未下载的记录。每份回传包核对长度、SHA-256 和接收回执。矩阵独立校验全量 8,192 个浮点值。图像在借用端按轮次重新计算每个采样点进行逐像素比对。完整复算属于验收成本。
 
-借用端也可执行 `.\tools\FileLab\Receive-Trial.ps1 @params -WaitSeconds 60`，按 5 秒间隔在指定时间内收取当前轮的新日志和结果。省略等待参数时只检查一次。它只接收本轮固定类型的文件，不在提供端启动计算。已在本地的包不会再次下载。
+借用端也可执行 `.\tools\FileLab\Receive-Trial.ps1 @params -WaitSeconds 60`，按 5 秒间隔在指定时间内收取当前轮的新日志和结果。省略等待参数时只检查一次。它只接收本轮固定类型的文件，不在提供端启动计算。图像复算需要 Python、NumPy 和对应的提供端日志。图像先于日志抵达时，待日志可用后重跑同一命令。
+
+**中断后重跑接收**。脚本合并当前轮的远端列表、本地包和已有下载记录。已完成下载但尚未复制的包可从 Inbox 恢复。已有包会重新核对唯一的下载记录、长度和 SHA-256，检查 `owner.log` 中对应的 `RECEIVED` 或 `VERIFIED`，再对矩阵或图像做独立复算。缺失、冲突或损坏时停止，不覆盖也不重复下载。单独的 `Link.ps1 -Action List` 仍只列远端。
+
+运行 `.\tools\FileLab\Receive-Trial.ps1 @params -LocalOnly` 可以只复核当前轮已有文件，接收进程正常退出后脚本自动进入该模式。保留原工作目录、传输记录和 Inbox。若私钥已经随进程退出，只有尚未解密的密文时无法完成核验。不要用新一轮的结果或回执填补缺口。
 
 ## 本地 ComfyUI 出图
 

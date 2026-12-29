@@ -9,7 +9,6 @@ def route_panel(events,now):
     start=next((i for i in range(len(events)-1,-1,-1) if 'remaining_blocks' in events[i]),None)
     if start is None:return ''
     recent=events[start:]
-    if not recent[0]['remaining_blocks']:return ''
     rates={}
     failed=set()
     active=None
@@ -23,7 +22,8 @@ def route_panel(events,now):
         if item.get('selected') in ROUTES:active=item['selected']
     last=recent[-1]
     age=(now-datetime.fromisoformat(last['at'])).total_seconds()
-    if last.get('remaining_bytes')==0:status='本轮传输已完成'
+    if last.get('confirmed') is True:status='本轮传输已完成'
+    elif last.get('remaining_bytes')==0:status='分块已收齐，等待最终确认'
     elif not 0<=age<=120:status='等待新的分块回执'
     elif active:status='本块选用 '+ROUTES[active]
     else:status='正在核对可用线路'

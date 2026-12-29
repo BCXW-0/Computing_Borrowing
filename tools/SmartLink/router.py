@@ -12,6 +12,19 @@ from model import (PROBE, LABELS, Refused, Sample, Selector, check, digest, dire
 
 NETWORK = (OSError, EOFError, asyncio.IncompleteReadError)
 POLL = .25
+PERMIT_SECONDS = 15
+
+
+def permit_ms(budget):
+    return int(min(PERMIT_SECONDS, budget.left()) * 1000)
+
+
+def deadline(started, ms):
+    # Charge the entire round trip against the lender's remaining time, without clock sync.
+    check(type(ms) is int and 0 < ms <= PERMIT_SECONDS * 1000, "provider permit")
+    end = started + ms / 1000
+    check(time.monotonic() < end, "provider permit expired")
+    return end
 
 
 async def wait_file(box, name, budget, wait=60):
@@ -28,9 +41,20 @@ async def control(box, session, plan, name, obj):
     await box.put(plan.leaf(name), session.wrap(name, encode(obj)))
 
 
-async def receive(box, session, plan, name, budget):
-    frame = await wait_file(box, plan.leaf(name), budget)
+async def receive(box, session, plan, name, budget, wait=60):
+    frame = await wait_file(box, plan.leaf(name), budget, wait)
     return json.loads(session.unwrap(name, frame))
+
+
+async def relay_permit(box, session, plan, budget, serial, index):
+    challenge = [index, plan.blocks[index].sha, os.urandom(16).hex()]
+    started = time.monotonic()
+    await control(box, session, plan, f"ask-{serial}", challenge)
+    label = f"grant-{serial}"
+    frame = await wait_file(box, plan.leaf(label), budget, PERMIT_SECONDS)
+    echo, ms = json.loads(session.unwrap(label, frame))
+    check(echo == challenge, "provider permit mismatch")
+    return deadline(started, ms)
 
 
 async def negotiate(stack, plan, box, paths, budget, client):
@@ -104,6 +128,7 @@ class Sink:
 
     async def serve(self, pipe):
         probes = 0
+        granted = None
         try:
             while not self.retired:
                 data = await asyncio.wait_for(pipe.read(), self.budget.left())
@@ -121,8 +146,15 @@ class Sink:
                         f.seek(0)
                         sha = digest(f.read())
                     probes += 1
+                elif data[:1] == b"A":
+                    check(probes == 4 and granted is None and index < len(self.plan.blocks)
+                          and data[5:] == bytes.fromhex(self.plan.blocks[index].sha), "request")
+                    granted = index
+                    await pipe.write(data[:5] + permit_ms(self.budget).to_bytes(4, "big"))
+                    continue
                 else:
-                    check(data[0:1] == b"B" and probes == 4, "unexpected data")
+                    check(data[0:1] == b"B" and index == granted, "unexpected data")
+                    granted = None
                     sha = self.commit(index, data[5:])
                 await pipe.write(data[:5] + bytes.fromhex(sha))
         except NETWORK:
@@ -137,6 +169,7 @@ async def provide(plan, box, paths, root, budget):
         tasks = [asyncio.create_task(sink.serve(p)) for p, _ in pipes.values()]
         try:
             fence, end = plan.leaf("fence"), plan.leaf("end")
+            serial, last = 0, -1
             while True:
                 budget.left()
                 for task in tasks:
@@ -146,9 +179,26 @@ async def provide(plan, box, paths, root, budget):
                     req = await receive(box, session, plan, "fence", budget)
                     result = sink.fence(req["index"])
                     await control(box, session, plan, "retired", result)
+                ask = f"ask-{serial}"
+                if serial < len(plan.blocks) and box.arrived(plan.leaf(ask)):
+                    challenge = await receive(box, session, plan, ask, budget)
+                    index, sha, nonce = challenge
+                    check(type(index) is int and last < index < len(plan.blocks)
+                          and sha == plan.blocks[index].sha and len(nonce) == 32
+                          and sink.state(index) is None, "relay request")
+                    await control(box, session, plan, f"grant-{serial}", [challenge, permit_ms(budget)])
+                    last, serial = index, serial + 1
                 if box.arrived(end):
-                    check(await receive(box, session, plan, "end", budget) == "done")
+                    done = await receive(box, session, plan, "end", budget)
+                    check(type(done) is dict and set(done) == {"reconfirm"}, "end")
+                    indices = done["reconfirm"]
+                    check(type(indices) is list and len(indices) <= len(plan.blocks)
+                          and indices == sorted(set(indices)), "reconfirm")
                     sink.retired = True
+                    # Recovery of a lost finish must cover the actual earlier ciphertext.
+                    for i in indices:
+                        budget.left()
+                        check(sink.state(i) is not None, "missing cached block")
                     items = await box.inventory()
                     check(all(items.get(b.name) == b.size for b in plan.blocks), "inventory")
                     await control(box, session, plan, "finished", "ok")
@@ -161,12 +211,21 @@ async def provide(plan, box, paths, root, budget):
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def request(pipe, op, index, data, timeout):
+async def request(pipe, op, index, data, timeout, before_body=lambda: None):
     header = op + index.to_bytes(4, "big")
+    sha = bytes.fromhex(digest(data))
     async with asyncio.timeout(timeout):
+        if op == b"B":
+            ask = b"A" + header[1:]
+            started = time.monotonic()
+            await pipe.write(ask + sha)
+            grant = await pipe.read(9)
+            check(len(grant) == 9 and grant[:5] == ask, "direct permit")
+            deadline(started, int.from_bytes(grant[5:], "big"))
+            before_body()
         await pipe.write(header + data)
         ack = await pipe.read(37)
-    check(ack == header + bytes.fromhex(digest(data)), "bad acknowledgement")
+    check(ack == header + sha, "bad acknowledgement")
 
 
 async def calibrate(plan, box, pipes, budget):
@@ -236,17 +295,15 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
             pending.append(index)
     left = sum(plan.blocks[i].size for i in pending)
     report({"remaining_blocks": len(pending), "remaining_bytes": left})
-    if not pending:
+    if not pending and not paths:
         return
     async with AsyncExitStack() as stack:
         session, pipes = None, {}
         if paths:
-            try:
-                session, pipes = await negotiate(stack, plan, box, paths, budget, True)
-            except TimeoutError:
-                # No block has been sent. A late server won't see any block requests.
-                report({"direct": "unavailable"})
-        sel = await calibrate(plan, box, pipes, budget) if pipes else None
+            session, pipes = await negotiate(stack, plan, box, paths, budget, True)
+            check(session is not None, "missing provider")
+        serial = 0
+        sel = await calibrate(plan, box, pipes, budget) if pipes and pending else None
         if sel:
             report({"measured_MiB_s": {k: round(t.rate()/1048576, 3)
                                         for k, t in sel.tracks.items() if t.rate()},
@@ -267,7 +324,7 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
             if key != "ssh":
                 try:
                     timeout = max(15, 4*len(data)/sel.tracks[key].rate()+5)
-                    await request(pipes[key][0], b"B", index, data, min(timeout, budget.left()))
+                    await request(pipes[key][0], b"B", index, data, min(timeout, budget.left()), budget.left)
                 except NETWORK:
                     # Retire ALL direct writers, including delayed packets from this request.
                     done = await retire(plan, box, session, budget, index)
@@ -275,9 +332,13 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
                     sel = None
                     report({"fenced": index, "already_committed": done})
             if key == "ssh":
+                dispatch_by = None
+                if session:
+                    dispatch_by = await relay_permit(box, session, plan, budget, serial, index)
+                    serial += 1
                 budget.left()
                 try:
-                    await box.put(row.name, data)
+                    await box.put(row.name, data, dispatch_by=dispatch_by)
                 except NETWORK:
                     if not await sync_one(box, row, await box.inventory()):
                         raise Refused("uncertain upload; reconcile on resume") from None
@@ -291,7 +352,11 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
                     "seconds": round(seconds, 3), "eta_s": round(left / sel.tracks[key].rate())
                     if sel and key in sel.tracks else None})
         if session:
-            await control(box, session, plan, "end", "done")
-            check(await receive(box, session, plan, "finished", budget) == "ok", "receipt")
+            previous = [i for i, b in enumerate(plan.blocks) if b.name in confirmed]
+            await control(box, session, plan, "end", {"reconfirm": previous})
+            # Large recoveries re-read local ciphertext. The session deadline still takes priority.
+            wait = 60 + sum(plan.blocks[i].size for i in previous) / (64 << 20)
+            check(await receive(box, session, plan, "finished", budget, wait) == "ok", "receipt")
         latest = await box.inventory()
         check(all(latest.get(b.name) == b.size for b in plan.blocks), "incomplete")
+        return session is not None

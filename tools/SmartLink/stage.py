@@ -7,7 +7,7 @@ import shutil
 import time
 
 from model import Block, Plan, MIB, Budget, check, digest, directory, publish, read, single_writer
-from receipts import history
+from receipts import history, save_plan
 
 
 def stage(state, outbox, weights, box, expires, now=time.time):
@@ -17,9 +17,11 @@ def stage(state, outbox, weights, box, expires, now=time.time):
 
 
 def _stage(state, outbox, weights, box, expires, now):
-    tag, expected, rows, _ = history(state)
+    tag, expected, rows, sessions = history(state)
     check(directory(outbox).name == tag and 0 < expires-now() <= 28800, "scope")
-    groups = json.loads((state/"blocks.json").read_text("utf8"))
+    raw_manifest = read(state/"blocks.json", 2*MIB)
+    check(digest(raw_manifest) == sessions.source, "source changed")
+    groups = json.loads(raw_manifest)
     run = secrets.token_hex(8)
     missing = []
     for group, (source, pinned) in zip(groups, weights, strict=True):
@@ -47,8 +49,11 @@ def _stage(state, outbox, weights, box, expires, now):
                 check(box.decrypt(data[:12], data[12:], aad) == raw, "seal")
                 missing.append(Block(name, len(data), digest(data)))
             check(not f.read(1), "length")
+    # A new paired run can re-confirm previous receipts without resending their bytes.
+    missing.extend(b for name, b in sessions.pending.items() if name in rows)
     if not missing:
         return None
     plan = Plan(tag, run, expires, tuple(missing))
-    publish(state, plan.leaf("manifest"), plan.data(), Budget(plan, state).left)
+    check(set(sessions.pending.values()) <= set(plan.blocks), "pending ciphertext changed")
+    save_plan(state, plan, sessions.source, Budget(plan, state))
     return plan
