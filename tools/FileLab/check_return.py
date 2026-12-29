@@ -5,7 +5,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from verify_field import verify
+from verify_field import authenticated_output, verify
 
 
 def require(test, reason):
@@ -54,7 +54,7 @@ def check(root):
         ciphertext, digest = verified_bytes(sealed)
         name = sealed.name[len(stem)+1:] + ".txt"
         require(f"RECEIVED {name} bytes={len(ciphertext)} SHA256={digest}" in records, "no log receipt")
-        plain = (root / name).read_bytes()
+        plain = authenticated_output(root, packet, sealed, records)
         require(len(plain) + 412 == len(ciphertext) and plain not in ciphertext, "unexpected log envelope")
         messages.append(plain.decode("utf-8"))
     for task, ext in (("cuda", "cuda.jsb"), ("render", "render.jri")):

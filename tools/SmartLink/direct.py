@@ -53,7 +53,7 @@ class Session:
         check(len(other) == 32 and other != self.public and not hasattr(self, "box"), "identity")
         shared = self.private.exchange(x25519.X25519PublicKey.from_public_bytes(other))
         self.box = AESGCM(HKDF(algorithm=hashes.SHA256(), length=32, salt=self.scope,
-                               info=b"js24:upload:v3").derive(shared))
+                               info=b"js24:upload:v4").derive(shared))
         del self.private
 
     def wrap(self, label, plain):
@@ -220,7 +220,7 @@ class Path:
         return pipe
 
     async def open_quic(self, pair, doc):
-        config = QuicConfiguration(is_client=self.client, alpn_protocols=["js24-up-3"],
+        config = QuicConfiguration(is_client=self.client, alpn_protocols=["js24-up-4"],
             idle_timeout=180, max_datagram_size=1200, max_data=4 << 20, max_stream_data=4 << 20,
             congestion_control_algorithm="cubic", migrate_to_preferred_address=False)
         cid = None

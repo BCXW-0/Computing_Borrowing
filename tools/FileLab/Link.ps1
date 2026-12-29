@@ -154,6 +154,15 @@ foreach($row in $rows){
         if($output.Length -ne $size -or $output.Attributes -band [IO.FileAttributes]::ReparsePoint){
             throw 'Incomplete decrypted output.'
         }
+        $purpose=$leaf.Substring($stem.Length+1)
+        $bound=@($lines | Where-Object {$_.StartsWith("BOUND $purpose ",[StringComparison]::Ordinal)})
+        $received=@($lines | Where-Object {$_.StartsWith("RECEIVED $plain ",[StringComparison]::Ordinal)})
+        $requestHash=(Get-FileHash -LiteralPath $requests[0].FullName).Hash
+        $plainHash=(Get-FileHash -LiteralPath $output.FullName).Hash
+        if($received.Count -ne 1 -or $bound.Count -ne 1 -or
+           $bound[0] -cne "BOUND $purpose request=$requestHash packet=$hash plain=$plainHash"){
+            throw 'Missing or conflicting plaintext evidence.'
+        }
         Write-Output "Received and decrypted $plain"
     }
 }

@@ -32,12 +32,15 @@ internal static class FileGpu {
     [DllImport("nvml.dll",CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetTemperature(IntPtr gpu,uint sensor,out uint degrees);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("nvml.dll",CallingConvention=CallingConvention.Cdecl)] static extern int nvmlDeviceGetCount_v2(out uint count);
+    internal static uint Activity,Power,Degrees;
+    internal static ulong Free;
     internal static string SharedBlock(uint kernel,int status,ulong free,ulong total,uint mw,uint temp){
         const ulong GiB=1073741824;
         if(kernel>100||total==0||free>total||(status!=0&&status!=7)||mw==0||mw==uint.MaxValue||temp==0)
             return "设备读数不完整";
         if(free<12*GiB)return "空闲显存不足 12 GiB";
         if(temp>=75||mw>=180000)return "温度或功耗超出本轮余量条件";
+        if(kernel>=95&&(temp>=73||mw>=170000||free==12*GiB))return "持续高负载余量不足";
         return "";
     }
     internal static string Info="NVIDIA 状态未知，仅 CPU";
@@ -52,7 +55,13 @@ internal static class FileGpu {
         if(free<=total*8/10||free<=4096UL*1048576)why.Add("空闲显存须超过 80% 且超过 4 GiB");
         return string.Join("、",why);
     }
+#if LOCAL_FILE_CHECK
+    internal static Func<bool> TestReading;
+#endif
     internal static bool Idle(bool shared=false){
+#if LOCAL_FILE_CHECK
+        if(TestReading!=null)return TestReading();
+#endif
         Info="NVIDIA 状态未知，仅 CPU";
         Reason="设备状态未知";
         sample="NVML 未知";
@@ -72,6 +81,7 @@ internal static class FileGpu {
                     if(nvmlDeviceGetPowerUsage(card,out mw)!=0)mw=0;
                     if(nvmlDeviceGetTemperature(card,0,out temp)!=0)temp=0;
                 }catch(EntryPointNotFoundException){}
+                Activity=rates.gpu;Power=mw;Degrees=temp;Free=mem.free;
                 Reason=shared?SharedBlock(rates.gpu,result,mem.free,mem.total,mw,temp):
                     BlockedBy(rates.gpu,count,result,mem.free,mem.total);
 #if LOCAL_FILE_CHECK
@@ -106,6 +116,7 @@ internal static class FileGpu {
     internal static void RequireReady(bool shared,CancellationToken token,Action<string> log){
         token.ThrowIfCancellationRequested();
         bool ok=Idle(shared);
+        token.ThrowIfCancellationRequested();
         log(Info+(ok?"":"，"+Reason));
         if(!ok)throw new InvalidOperationException("GPU busy");
     }
@@ -193,7 +204,12 @@ internal sealed class FileProvider:Form {
         }
     }
     internal static string Execute(byte[] packet,int option,bool shared,Consent consent,CancellationToken token){
-        Session.ValidateRequest(packet);
+        using(var window=new TrialWindow(packet,CancellationToken.None))
+        using(var linked=CancellationTokenSource.CreateLinkedTokenSource(token,window.Token)){
+            return ExecuteBound(packet,option,shared,consent,linked.Token,window);
+        }
+    }
+    static string ExecuteBound(byte[] packet,int option,bool shared,Consent consent,CancellationToken token,TrialWindow window){
         Compute.Require(option>=0&&option<=3&&(!shared||option==1||option==2));
         // Matrix batches consume the same permit in StageRoot.BatchPermit.
         if(option<2)consent.RequirePending();else consent.Take();
@@ -204,18 +220,22 @@ internal sealed class FileProvider:Form {
         byte[] data=null;
         try{
             token.ThrowIfCancellationRequested();
-            if(option==3)FileGpu.Observe(token,log);
+            window.Check();
+            if(option==3){FileGpu.Observe(token,log);token.ThrowIfCancellationRequested();window.Check();}
             else{
                 string path=Path.Combine(FileLab.Root,Session.Stem(packet)+new[]{".cpu.jsb",".cuda.jsb",".render.jri"}[option]);
                 if(File.Exists(path)||File.Exists(path+".partial"))throw new IOException();
                 if(option!=0){
                     FileGpu.CheckReady(shared,token,log);
+                    token.ThrowIfCancellationRequested();window.Check();
                     log(CudaGpu.Driver());
                 }
+                token.ThrowIfCancellationRequested();window.Check();
                 data=option==2?CudaGpu.FieldRequest(packet,shared,token,log):
                     Session.ProcessRequest(packet,option==0?0:3,consent,token,log,shared);
                 token.ThrowIfCancellationRequested();
-                FileLab.Publish(path,data);
+                window.Check();
+                FileLab.Publish(path,data,()=>{token.ThrowIfCancellationRequested();window.Check();});
                 log("resultBytes="+data.Length+" SHA256="+Session.Digest(data));
             }
             outcome="本轮完成";

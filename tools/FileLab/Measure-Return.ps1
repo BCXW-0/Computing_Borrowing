@@ -15,6 +15,9 @@ if($requests.Count -ne 1){throw 'Expected exactly one request.'}
 $stem='JieSuan24-'+(Get-FileHash -LiteralPath $requests[0].FullName).Hash.Substring(0,20)
 if($requests[0].BaseName -cne $stem){throw 'Request identity mismatch.'}
 $render=$Device -eq 'Render'
+if($render){
+    $null=& (Join-Path $PSScriptRoot 'Link.ps1') -Folder $root -ChannelDir $ChannelDir -Action Render -LocalOnly
+}
 $extension=if($render){'jri'}else{'jsb'}
 $leaf="$stem.$($Device.ToLowerInvariant()).$extension"
 $received=@(Get-Content -LiteralPath (Join-Path $root 'transfers.jsonl') | ForEach-Object {$_|ConvertFrom-Json} |

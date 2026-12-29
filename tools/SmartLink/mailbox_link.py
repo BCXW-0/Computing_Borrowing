@@ -3,6 +3,7 @@ import asyncio
 import datetime
 import re
 import secrets
+import shutil
 import subprocess
 import time
 
@@ -45,6 +46,7 @@ class Lar:
         for i in range(len(plan.blocks)):
             self.outgoing.add(plan.leaf(f"ask-{i}"))
             self.incoming.add(plan.leaf(f"grant-{i}"))
+        self.remaining = 128 << 20
         self.seen = {}
         self.used = set()
         self.serial = asyncio.Lock()
@@ -113,8 +115,16 @@ class Lar:
               and self.seen.get(block.name) == block.size, "receipt scope")
         block.verify(await self._readback(block.name, block.size))
 
+    def preflight(self, size):
+        check(size <= self.remaining, "readback budget exceeded; use paired verification or set readback-mib")
+        if size:
+            check(shutil.disk_usage(directory(self.inbox)).free >= size + (512 << 20), "Inbox space")
+
     async def _readback(self, name, cap):
         check(0 < self.seen.get(name, 0) <= cap <= LIMIT, "scope")
+        if name.endswith(".bin"):
+            self.preflight(self.seen[name])
+            self.remaining -= self.seen[name]
         leaf = "read-" + secrets.token_hex(6) + "-" + name
         result = await self.call("get", self.remote+"\\"+name, self.plan.tag+"\\"+leaf)
         data = read(self.inbox / leaf, cap, self.seen[name])

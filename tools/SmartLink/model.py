@@ -48,7 +48,7 @@ def directory(path):
 def read(path, cap, exact=None):
     s = path.lstat()
     check(stat.S_ISREG(s.st_mode) and not getattr(s, "st_file_attributes", 0) & 1024
-          and s.st_nlink == 1 and 0 < s.st_size <= cap, "file")
+          and s.st_nlink == 1 and (s.st_size > 0 or exact == 0) and s.st_size <= cap, "file")
     with path.open("rb") as f:
         check(os.path.samestat(s, os.fstat(f.fileno())), "changed file")
         data = f.read(cap + 1)
@@ -133,14 +133,14 @@ class Plan:
                   and 28 < b.size <= LIMIT and re.fullmatch("[0-9a-f]{64}", b.sha), "entry")
 
     def data(self):
-        return encode(["js24-up-3", self.tag, self.run, self.expires, self.mode,
+        return encode(["js24-up-4", self.tag, self.run, self.expires, self.mode,
                        [[b.name, b.size, b.sha] for b in self.blocks]])
 
     @classmethod
     def parse(cls, raw):
         check(len(raw) <= 192 * 1024, "large manifest")
         fields = json.loads(raw)
-        check(type(fields) is list and len(fields) == 6 and fields[0] == "js24-up-3",
+        check(type(fields) is list and len(fields) == 6 and fields[0] == "js24-up-4",
               "manifest version; prepare a new task")
         _, tag, run, expires, mode, rows = fields
         plan = cls(tag, run, expires, tuple(Block(*r) for r in rows), mode)
@@ -178,20 +178,25 @@ class Sample:
     live: list[float] = field(default_factory=list)
     setup: float = 0
     failed: bool = False
+    roundtrip: float = 0.
 
     def measure(self, elapsed, size=PROBE, *, probe=True):
         check(math.isfinite(elapsed) and elapsed > 0 and size > 0, "timing")
         if probe:
-            check(size == PROBE)
+            check(size <= PROBE)
             self.times.append(size / elapsed)
-        elif size >= PROBE:
+        else:
             self.live.append(size / elapsed)
             self.live = self.live[-3:]
 
     def rate(self):
         if self.failed or len(self.times) < 3:
             return 0
-        return median(self.live) if len(self.live) >= 2 else median(self.times)
+        return median(self.live) if self.live else median(self.times)
+
+    def estimate(self, size, count):
+        # Live throughput already includes challenge, transmission, flush and ACK.
+        return size / self.rate() + (0 if self.live else self.roundtrip * count)
 
 
 class Selector:
@@ -200,12 +205,12 @@ class Selector:
         self.tracks = {"ssh": Sample()}
         self.active = "ssh"
 
-    def choose(self, left):
+    def choose(self, left, count=1):
         check(left > 0 and self.tracks["ssh"].rate() > 0, "no baseline")
         if not self.tracks[self.active].rate():
             self.active = "ssh"
-        old = left / self.tracks[self.active].rate()
-        candidates = [(left / t.rate() + (t.setup if k != self.active else 0), k)
+        old = self.tracks[self.active].estimate(left, count)
+        candidates = [(t.estimate(left, count) + (t.setup if k != self.active else 0), k)
                       for k, t in self.tracks.items() if k in LABELS and t.rate()]
         cost, best = min(candidates)
         if cost <= old * .8 and old - cost >= 1:

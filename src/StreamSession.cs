@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Net.Security;
@@ -223,13 +224,18 @@ internal static partial class Session {
                             int size=Read16(wire);
                             Compute.Require(size>=413&&size<=StageRoot.FrameSize);
                             var slot=slots[completed];
+                            receiving.Start();
                             var frame=Compute.Read(wire,size);
+                            receiving.Stop();
                             byte[] raw=Volatile.Read(ref slot.Input);
                             Compute.Require(raw!=null);
                             byte[] result=null;
                             try{
                                 result=Compute.DecryptPacked(owner,Context(id,completed,raw),frame);
-                                Compute.Verify(raw,result);token.ThrowIfCancellationRequested();
+                                checking.Start();
+                                Compute.Verify(raw,result);
+                                checking.Stop();
+                                token.ThrowIfCancellationRequested();
                                 paths[completed]=Save(result,output,log,prefix+(completed+1).ToString("D3"));
                             }finally{Cipher.Zero(result);slot.ClearInput();}
                             slot.Digest=Hash(frame);
@@ -244,6 +250,8 @@ internal static partial class Session {
                         receipt.Received(true);verified=true;
                     }catch(Exception e){Abort(e);}
                     Join(sender);
+                    log(string.Format("本端写入 {0:F2} ms，回传正文读取 {1:F2} ms，全量复验 {2:F2} ms。各阶段可重叠。",
+                        sending.Elapsed.TotalMilliseconds,receiving.Elapsed.TotalMilliseconds,checking.Elapsed.TotalMilliseconds));
                     log("全部 "+total+" 批已保存并重读，已核验本轮清理回执。");
                     return paths;
                 }finally{
@@ -252,6 +260,7 @@ internal static partial class Session {
                 }
             }
         }
+        readonly Stopwatch sending=new Stopwatch(),receiving=new Stopwatch(),checking=new Stopwatch();
         int issued;
         void Upload(Func<int,byte[]> load,SemaphoreSlim credits){
             byte[] cache=null;
@@ -272,7 +281,9 @@ internal static partial class Session {
                         Volatile.Write(ref slot.Input,raw);raw=null;
                         Volatile.Write(ref issued,i+1);
                         flow.UploadStarted(i+1);
+                        sending.Start();
                         Send(new byte[]{InputBlock,(byte)i},U16(ex.Length),U16(ew.Length),ex,ew);
+                        sending.Stop();
                     }finally{Cipher.Zero(raw);Cipher.Zero(x);Cipher.Zero(w);Cipher.Zero(ex);Cipher.Zero(ew);}
                 }
             }finally{Cipher.Zero(cache);}

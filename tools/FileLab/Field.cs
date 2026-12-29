@@ -76,8 +76,9 @@ static partial class CudaGpu {
             args=Marshal.AllocHGlobal(16);
             Marshal.WriteInt64(args,(long)p);
             Marshal.WriteInt32(args,12,(int)(seed&65535));
+            using(var pace=GpuPacing.Open())
             for(int row=0;row<448;row+=16){
-                if(shared&&row!=0)Thread.Sleep(15);
+                pace.Before(row/16);
                 Marshal.WriteInt32(args,8,row);
                 Ok(cuLaunchKernel(fn,5,16,1,128,1,1,0,IntPtr.Zero,new[]{args,args+8,args+12},IntPtr.Zero));
                 Ok(cuCtxSynchronize());
@@ -120,25 +121,35 @@ static partial class CudaGpu {
         finally{Cipher.Zero(pixels);Cipher.Zero(packed);Cipher.Zero(envelope);}
     }
     internal static byte[] FieldRequest(byte[] packet,bool shared,CancellationToken stop,Action<string> log){
-        Session.ValidateRequest(packet);
+        using(var window=new TrialWindow(packet,stop)){
+            return FieldBound(packet,shared,window.Token,log,window);
+        }
+    }
+    static byte[] FieldBound(byte[] packet,bool shared,CancellationToken stop,Action<string> log,TrialWindow window){
         var timer=Stopwatch.StartNew();
         using(var limits=new WorkLimits(5,1024,true,1))
         using(var budget=CancellationTokenSource.CreateLinkedTokenSource(stop,limits.SafetyStop))
+        using(var pace=new GpuPacing(shared?15:0))
         using(var child=new Process()){
             var psi=new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,"--field"){
                 CreateNoWindow=true,UseShellExecute=false,RedirectStandardInput=true,
                 RedirectStandardOutput=true,RedirectStandardError=true
             };
             psi.EnvironmentVariables["CUDA_CACHE_DISABLE"]="1";
+            pace.Configure(psi);
+            limits.CheckDispatch=window.Check;
+            limits.StopTiles=pace.Stop;
             child.StartInfo=psi;
             var context=PrivateReturn.Context(packet,"render.jri");
             byte[] reply=null;
             try{
                 FileGpu.RequireReady(shared,stop,log);
+                window.Check();
                 limits.Start(child,3,stop);
                 try{
                     budget.CancelAfter(35000);
                     using(budget.Token.Register(()=>limits.Interrupt(child))){
+                        window.Check();budget.Token.ThrowIfCancellationRequested();
                         using(var pipe=child.StandardInput.BaseStream)
                             Compute.Write(pipe,context,packet.Skip(28).Take(384).ToArray(),new[]{(byte)(shared?1:0)});
                         using(var pipe=child.StandardOutput.BaseStream){
@@ -156,6 +167,7 @@ static partial class CudaGpu {
                 stop.ThrowIfCancellationRequested();
                 log("CUDA 640x448, 4 samples/pixel, 28 tiles, buffer zero readback="+PrivateReturn.Pixels+
                     " B, worker=0, peakMiB="+limits.PeakMiB+", providerMs="+timer.ElapsedMilliseconds);
+                window.Check();
                 return reply;
             }catch{Cipher.Zero(reply);throw;}
         }

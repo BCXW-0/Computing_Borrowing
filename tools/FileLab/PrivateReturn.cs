@@ -79,7 +79,9 @@ internal static class PrivateReturn {
                     text.All(c=>c=='\r'||c=='\n'||!char.IsControl(c)));
             }
             var name=image?"render.u16":suffix+".txt";
-            FileLab.Publish(Path.Combine(FileLab.Root,name),pixels??plain);
+            FileLab.AcceptOutput(Path.Combine(FileLab.Root,name),pixels??plain);
+            Console.WriteLine("BOUND "+suffix+" request="+Session.Digest(packet)+" packet="+Session.Digest(envelope)+
+                " plain="+Session.Digest(pixels??plain));
             Console.WriteLine("RECEIVED "+name+" bytes="+envelope.Length+" SHA256="+Session.Digest(envelope));
             Console.Out.Flush();
         }finally{Cipher.Zero(plain);Cipher.Zero(pixels);}

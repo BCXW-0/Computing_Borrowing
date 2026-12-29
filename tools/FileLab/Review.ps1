@@ -53,7 +53,25 @@ try{
 }
 if($LASTEXITCODE -ne 0 -or $external.Count -ne 1 -or $external[0] -cnotmatch '^PASS batches=4 values=8192 max_abs_error='){throw 'Independent arithmetic check failed.'}
 $external
+$verifyUs=$null
+$cost=@($log | Where-Object {$_ -cmatch "^COST SHA256=$sha verifyUs=(\d+) localMacSaved=0$"})
+if($cost.Count -eq 1 -and $cost[0] -cmatch 'verifyUs=(\d+)'){$verifyUs=[long]$Matches[1]}
+$queueUs=$null;$workerUs=$null;$cleanupUs=$null
+$messages=@(Get-ChildItem -LiteralPath $root -File -Filter 'r*.jlg.txt')
+if($messages.Count){
+    $null=& (Join-Path $PSScriptRoot 'Link.ps1') -Folder $root -ChannelDir $ChannelDir -Action Logs -LocalOnly
+    foreach($file in $messages){
+        $leaf=$file.Name.Substring(0,$file.Name.Length-4)
+        if(!(Test-Path -LiteralPath (Join-Path $root "$name.$leaf"))){continue}
+        $text=Get-Content -LiteralPath $file.FullName -Encoding UTF8 -Raw
+        if($text.Contains("SHA256=$sha") -and $text -cmatch '(?m)^COST queueUs=(\d+) workerUs=(\d+) cleanupUs=(\d+)\r?$'){
+            if($null -ne $workerUs){throw 'Ambiguous provider timing.'}
+            $queueUs=[long]$Matches[1];$workerUs=[long]$Matches[2];$cleanupUs=[long]$Matches[3]
+        }
+    }
+}
 [pscustomobject]@{
+    queueUs=$queueUs;workerUs=$workerUs;cleanupUs=$cleanupUs;verifyUs=$verifyUs;localMacSaved=0
     device=$Device; requestBytes=$up[0].bytes; resultBytes=$bytes; sendMs=$up[0].ms; remoteMs=$provider
     receiveMs=$down[0].ms; verifyAndSaveMs=$save; providerPeakMiB=$peak; providerReport='worker=0 staged=0'
     activeMs=[math]::Round(($up[0].ms+$provider+$down[0].ms+$save),1)

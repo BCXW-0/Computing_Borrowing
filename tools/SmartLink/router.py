@@ -138,7 +138,7 @@ class Sink:
                 check(len(data) > 5, "closed")
                 index = int.from_bytes(data[1:5], "big")
                 if data[0:1] == b"P":
-                    check(index == probes < 4 and len(data) == PROBE+5, "probe")
+                    check(index == probes < 4 and 5 < len(data) <= PROBE+5, "probe")
                     with tempfile.TemporaryFile(dir=self.root) as f:
                         f.write(data[5:])
                         f.flush()
@@ -254,13 +254,21 @@ async def request(pipe, op, index, data, timeout, before_body=lambda: None):
     check(ack == header + sha, "bad acknowledgement")
 
 
-async def calibrate(plan, box, pipes, budget):
+def probe_sizes(left, lanes):
+    # Total probe payload is at most one eighth of remaining data, across all lanes.
+    unit = min(PROBE, left // (8 * lanes * 8))
+    if unit < 4096:
+        return ()
+    return tuple(min(PROBE, unit * k) for k in (1, 2, 2, 3))
+
+
+async def calibrate(plan, box, pipes, budget, sizes):
     sel = Selector()
     for key, (_, seconds) in pipes.items():
         sel.tracks[key] = Sample(setup=seconds)
-    for i in range(4):
+    for i, size in enumerate(sizes):
         # Same random bytes within each round. The relay's normal SAVED includes fsync and reread.
-        payload = os.urandom(PROBE)
+        payload = os.urandom(size)
         order = list(sel.tracks)
         for key in order if i % 2 == 0 else reversed(order):
             track = sel.tracks[key]
@@ -276,8 +284,11 @@ async def calibrate(plan, box, pipes, budget):
                 except NETWORK:
                     track.failed = True
                     continue
+            elapsed = time.perf_counter()-t0
             if i:
-                track.measure(time.perf_counter()-t0)
+                track.measure(elapsed, size)
+            else:
+                track.roundtrip = elapsed
     return sel
 
 
@@ -313,6 +324,8 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
     check(set(confirmed) <= {row.name for row in plan.blocks}, "scope")
     items = await box.inventory()
     pending = []
+    box.preflight(sum(row.size for row in plan.blocks
+                      if row.name in items and row.name not in confirmed))
     for index, row in enumerate(plan.blocks):
         budget.left()
         check(row.name not in confirmed or confirmed[row.name] == row.sha, "receipt conflict")
@@ -331,7 +344,10 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
             session, pipes = await negotiate(stack, plan, box, paths, budget, True)
             check(session is not None, "missing provider")
         serial = 0
-        sel = await calibrate(plan, box, pipes, budget) if pipes and pending else None
+        sizes = probe_sizes(left, 1+len(pipes)) if pipes else ()
+        if pipes:
+            report({"probe_bytes": sum(sizes)*(1+len(pipes)), "probe_sizes": sizes})
+        sel = await calibrate(plan, box, pipes, budget, sizes) if sizes else None
         if sel:
             report({"measured_MiB_s": {k: round(t.rate()/1048576, 3)
                                         for k, t in sel.tracks.items() if t.rate()},
@@ -339,13 +355,13 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
                                     for k, t in sel.tracks.items()},
                     "setup_seconds": {k: round(t.setup, 3) for k, t in sel.tracks.items()},
                     "unavailable": [k for k in paths if k not in pipes or sel.tracks[k].failed]})
-        for index in pending:
+        for position, index in enumerate(pending):
             budget.left()
             row = plan.blocks[index]
             data = row.load(source)
-            key = sel.choose(left) if sel else "ssh"
+            key = sel.choose(left, len(pending)-position) if sel else "ssh"
             if sel:
-                check(budget.left() > len(data)/sel.tracks[key].rate(), "insufficient time")
+                check(budget.left() > sel.tracks[key].estimate(len(data), 1), "insufficient time")
             report({"selected": key, "index": index, "remaining_bytes": left,
                     "time_budget_s": int(budget.left())})
             started = time.perf_counter()

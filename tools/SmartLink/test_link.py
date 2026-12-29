@@ -76,12 +76,10 @@ class NoRoute:
         pass
 
 
-def standalone(test):
-    test.mode = "ssh"
-    return test
+from test_review import ReviewCases, standalone
 
 
-class Test(unittest.TestCase):
+class Test(ReviewCases, unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
@@ -279,7 +277,7 @@ class Test(unittest.TestCase):
     def test_udp_and_tcp(self):
         self.lar.cost = .30
         self.assertEqual(asyncio.run(self.pair(["tcp","lan","ipv6"])),2)
-        self.assertEqual(set(self.reports[1]["measured_MiB_s"]), {"tcp","lan","ipv6","ssh"})
+        self.assertEqual(set(next(e["measured_MiB_s"] for e in self.reports if "measured_MiB_s" in e)), {"tcp","lan","ipv6","ssh"})
         self.assertEqual(self.lar.writes,[])
 
     def test_ack_lost(self):
@@ -322,11 +320,11 @@ class Test(unittest.TestCase):
             asyncio.run(self.send({}, {b.name:b.sha}))
         self.assertEqual(self.lar.writes,[])
 
-    async def entry(self, paired=False, ready=False, plan=None, action="send"):
+    async def entry(self, paired=False, ready=False, plan=None, action="send", force=False, cap=128):
         plan = plan or self.plan
         args = SimpleNamespace(action=action, manifest=self.state/plan.leaf("manifest"),
                                approve=digest(plan.data()), minutes=5, reserve=0,
-                               state=self.state, channel=self.top, finalize=ready)
+                               state=self.state, channel=self.top, finalize=ready, verify_content=force, readback_mib=cap)
         paths = {"tcp": NoRoute()} if paired else {}
         with patch.object(link, "Lar", return_value=self.lar), patch.object(link, "endpoints",
                 return_value=paths), redirect_stdout(io.StringIO()):

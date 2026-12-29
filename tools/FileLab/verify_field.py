@@ -1,26 +1,45 @@
 """Independent integer verification for one bounded 640 x 448 GPU field."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 
 
+def authenticated_output(folder, packet, sealed, records):
+    """Local evidence assumes the original owner journal is protected from modification."""
+    purpose = sealed.name[len(packet.stem)+1:]
+    if not re.fullmatch(r"render\.jri|r[0-9a-f]{12}\.jlg", purpose) or sealed.name != packet.stem+"."+purpose:
+        raise ValueError("return scope")
+    name = "render.u16" if purpose == "render.jri" else purpose+".txt"
+    raw = sealed.read_bytes()
+    plain = (folder/name).read_bytes()
+    request = hashlib.sha256(packet.read_bytes()).hexdigest().upper()
+    cipher = hashlib.sha256(raw).hexdigest().upper()
+    if packet.stem != "JieSuan24-"+request[:20]:
+        raise ValueError("wrong request")
+    receipt = f"RECEIVED {name} bytes={len(raw)} SHA256={cipher}"
+    proof = f"BOUND {purpose} request={request} packet={cipher} plain={hashlib.sha256(plain).hexdigest().upper()}"
+    for prefix, expected in (("RECEIVED "+name+" ", receipt), ("BOUND "+purpose+" ", proof)):
+        if [r for r in records if r.startswith(prefix)] != [expected]:
+            raise ValueError("missing or conflicting owner evidence")
+    return plain
+
+
 def verify(folder):
     packet, = folder.glob("JieSuan24-*.jsq")
     req = packet.read_bytes()
-    if packet.stem != "JieSuan24-" + hashlib.sha256(req).hexdigest()[:20].upper():
-        raise ValueError("wrong request")
     image = folder / (packet.stem + ".render.jri")
     digest = hashlib.sha256(image.read_bytes()).hexdigest().upper()
-    receipt = f"RECEIVED render.u16 bytes={image.stat().st_size} SHA256={digest}"
-    if receipt not in (folder / "owner.log").read_text().splitlines():
-        raise ValueError("owner receipt missing")
-    if not any("task=render " in log and digest in log and "worker=0" in log
-               for log in (p.read_text(encoding="utf-8") for p in folder.glob("*.jlg.txt"))):
+    records = (folder/"owner.log").read_text(encoding="utf-8-sig").splitlines()
+    pixels = authenticated_output(folder, packet, image, records)
+    logs = [authenticated_output(folder, packet, p, records).decode("utf8")
+            for p in folder.glob(packet.stem+".r*.jlg")]
+    if not any("task=render " in log and digest in log and "worker=0" in log for log in logs):
         raise ValueError("no matching provider receipt")
     ctx = hashlib.sha256(b"JS24-private-v1/render.jri/" + req).digest()
-    actual = np.fromfile(folder / "render.u16", dtype="<u2").reshape(448, 640)
+    actual = np.frombuffer(pixels, dtype="<u2").reshape(448, 640)
     expected = reference(ctx)
     mismatch = int(np.count_nonzero(expected != actual))
     if mismatch:

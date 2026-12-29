@@ -95,13 +95,17 @@ internal static class LocalPair {
             Buffer.BlockCopy(field,0,raw,0,raw.Length);
             var sealedImage=PrivateReturn.Seal(key.ExportParameters(false).Modulus,ctx,PrivateReturn.PackPixels(raw));
             FileLab.Publish(Path.Combine(root,stem+".render.jri"),sealedImage);
-            PrivateReturn.PublishLog(request,"JS24 task=render fixture=cpu worker=0 SHA256="+Session.Digest(sealedImage));
+            PrivateReturn.PublishLog(request,"JS24 task=render fixture=cpu 74C worker=0 SHA256="+Session.Digest(sealedImage));
             string leaf=Path.GetFileName(Directory.GetFiles(root,stem+".r*.jlg").Single());
             PrivateReturn.Receive(key,request,leaf.Substring(stem.Length+1));
             PrivateReturn.Receive(key,request,"render.jri");
         }
     }
     [STAThread] public static int Main(string[] args){
+        if(args.Length==1&&args[0]=="--regression"){
+            try{return FileRegression.Run();}
+            catch(Exception ex){Console.Error.WriteLine(ex.GetType().Name+" "+ex.StackTrace);return 1;}
+        }
         if(args.Length==1&&args[0]=="--replay-image"){ReplayImage();return 0;}
         if(args.Length==1&&args[0]=="--compute")return Compute.Child();
         if(args.Length==1&&args[0]=="--field")return CudaGpu.FieldChild();

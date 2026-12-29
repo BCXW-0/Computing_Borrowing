@@ -61,6 +61,10 @@ internal sealed class WorkLimits : IDisposable {
     bool gpu,disposed,terminating,signaling,signaled;
     string reason="";
 
+#if FILELAB
+    internal Action CheckDispatch;
+    internal Action StopTiles;
+#endif
     internal Action<ProcessStartInfo> ConfigureWorker { get; set; }
     internal CancellationToken SafetyStop { get { return token; } }
     internal string Reason { get { lock(gate)return reason; } }
@@ -192,6 +196,10 @@ internal sealed class WorkLimits : IDisposable {
                 job=CreateJobObject(IntPtr.Zero,null);
                 Check(!job.IsInvalid,"创建 Job 失败");
                 SetCaps();
+#if FILELAB
+                if(CheckDispatch!=null)CheckDispatch();
+#endif
+                stop.ThrowIfCancellationRequested();
                 if(!child.Start())throw new InvalidOperationException("启动计算进程失败。");
                 worker=child;
                 Check(AssignProcessToJobObject(job,child.Handle),"绑定计算进程到 Job 失败");
@@ -244,6 +252,13 @@ internal sealed class WorkLimits : IDisposable {
         }
     }
     internal void Interrupt(Process child){
+#if FILELAB
+        if(StopTiles!=null){
+            StopTiles();
+            // Let a cooperative GPU child run its zero/readback finally before the hard stop.
+            if(child.WaitForExit(750))return;
+        }
+#endif
         lock(gate)if(worker==child)Kill();
     }
     // Framework Process.Dispose leaves synchronous pipe streams to their owner.

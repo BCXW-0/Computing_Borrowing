@@ -26,12 +26,38 @@ internal static class Compute {
         return Math.Max(0,s);
     }
     public static void Verify(byte[] a,byte[] b){
-        Require(b.Length==Output);
+        Require(a.Length==Input&&b.Length==Output);
+        // Eight independent columns, original k order and tolerance for every result.
+        var values=new float[Input/4];
+        try{
+            Buffer.BlockCopy(a,0,values,0,Input);
+            for(int row=0;row<128;row++)for(int col=0;col<16;col+=8){
+                float s0=0,s1=0,s2=0,s3=0,s4=0,s5=0,s6=0,s7=0;
+                for(int k=0;k<32;k++){
+                    float v=values[row*32+k];
+                    int w=4096+16*k+col;
+                    s0+=v*values[w];s1+=v*values[w+1];s2+=v*values[w+2];s3+=v*values[w+3];
+                    s4+=v*values[w+4];s5+=v*values[w+5];s6+=v*values[w+6];s7+=v*values[w+7];
+                }
+                int i=(row*16+col)*4;
+                CheckValue(b,i,s0);CheckValue(b,i+4,s1);CheckValue(b,i+8,s2);CheckValue(b,i+12,s3);
+                CheckValue(b,i+16,s4);CheckValue(b,i+20,s5);CheckValue(b,i+24,s6);CheckValue(b,i+28,s7);
+            }
+        }finally{Array.Clear(values,0,values.Length);}
+    }
+    static void CheckValue(byte[] b,int offset,float sum){
+        double v=Math.Max(0,sum),actual=BitConverter.ToSingle(b,offset);
+        Require(actual>=0&&Math.Abs(v-actual)<=1e-4+1e-5*Math.Abs(v));
+    }
+#if LOCAL_FILE_CHECK
+    internal static void Baseline(byte[] a,byte[] b,bool verify){
+        if(!verify){Calculate(0,a,b);return;}
         for(int i=0;i<2048;i++){
             double v=Value(a,i),actual=BitConverter.ToSingle(b,4*i);
             Require(actual>=0&&Math.Abs(v-actual)<=1e-4+1e-5*Math.Abs(v));
         }
     }
+#endif
     public static byte[] Read(Stream s,int count){
         byte[] b=new byte[count];int n=0;
         try{while(n<count){int got=s.Read(b,n,count-n);if(got<=0)throw new EndOfStreamException();n+=got;}return b;}
@@ -173,6 +199,9 @@ internal static class Compute {
                         budget.CancelAfter(35000);
                         using(budget.Token.Register(()=>limits.Interrupt(child))){
                             budget.Token.ThrowIfCancellationRequested();
+#if FILELAB
+                            if(limits.CheckDispatch!=null)limits.CheckDispatch();
+#endif
                             using(var stdin=child.StandardInput.BaseStream){
                                 Write(stdin,new byte[]{(byte)(backend|(packed?PackedFlag:0))},ctx,modulus,input);
                             }

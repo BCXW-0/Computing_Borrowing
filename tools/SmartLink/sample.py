@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from model import Block, Budget, MIB, Plan, check, digest, directory, encode, publish
-from receipts import save_plan
+from receipts import bind_key, save_plan
 
 
 def prepare(parent, channel, *, size=32*MIB, count=3, minutes=30, mode="paired"):
@@ -36,7 +36,9 @@ def prepare(parent, channel, *, size=32*MIB, count=3, minutes=30, mode="paired")
     manifest = encode([dict(synthetic=True, blocks=parts)])
     publish(state, "blocks.json", manifest)
     plan = Plan(tag,secrets.token_hex(8),int(time.time())+60*minutes,tuple(entries),mode)
-    save_plan(state, plan, digest(manifest), Budget(plan, state))
+    budget = Budget(plan, state)
+    bind_key(state, box, tag, digest(manifest), mode, budget.left)
+    save_plan(state, plan, digest(manifest), budget)
     return plan
 
 

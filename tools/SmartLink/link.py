@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct import Path as Direct, loop_factory
 from mailbox_link import Lar, Local
 from model import Block, Budget, Plan, Refused, check, digest, directory, encode, publish, read, single_writer
-from receipts import append_record, audit, history
+from receipts import append_record, audit, history, recover
 from router import provide, transfer, verify_peer
 
 
@@ -48,6 +48,8 @@ async def check_inventory(lar, rows):
 
 async def check_contents(lar, rows, budget, session=None):
     await check_inventory(lar, rows)
+    active_names = {b.name for b in lar.plan.blocks} if session else set()
+    lar.preflight(sum(r["size"] for n, r in rows.items() if n not in active_names))
     verified = set()
     if session is not None:
         check(lar.plan.mode == "paired", "unexpected verification session")
@@ -101,6 +103,11 @@ def trace(state):
 
 
 async def run(args):
+    if args.action == "recover":
+        state = directory(args.state)
+        with single_writer(state):
+            report(recover(state))
+        return
     if args.action == "audit":
         report(audit(directory(args.state)))
         return
@@ -144,6 +151,10 @@ async def dispatch(args, plan, raw, state, budget, emit):
     known = {n: r["sha"] for n, r in rows.items() if n in allowed}
     check(all(b.name not in known or known[b.name] == b.sha for b in plan.blocks), "receipt")
     lar = Lar(directory(args.channel), plan, budget)
+    cap = getattr(args, "readback_mib", 128)
+    check(0 <= cap <= 32769, "readback budget")
+    lar.remaining = cap << 20
+    force = getattr(args, "verify_content", False)
     if args.action == "offer":
         check(plan.mode == "paired", "only paired plans can be offered")
         items = await lar.inventory()
@@ -162,15 +173,22 @@ async def dispatch(args, plan, raw, state, budget, emit):
         check(set(expected) == set(rows) | allowed, "incomplete final plan")
     if rows:
         await check_inventory(lar, rows)
+    if force:
+        check(args.finalize, "verify-content requires finalize")
     fresh_pair = paths and plan.run not in sessions.runs
     if len(known) == len(plan.blocks) and not fresh_pair:
         if sessions.pending:
             emit({"remaining_bytes": 0, "verification": "pending"})
             raise Refused("missing authenticated finished; re-pair with fresh plan")
-        if args.finalize:
+        prior = (state/"ready.weights.json").exists()
+        if prior:
+            check(audit(state)["ready_record"], "ready")
+        verify = args.finalize and (force or not prior)
+        if verify:
             await finalize(state, lar, budget)
         emit({"remaining_blocks": 0, "remaining_bytes": 0, "action": "no_upload",
-              "verification": "verified" if args.finalize else "inventory", "confirmed": args.finalize})
+              "previously_published": prior, "verification": "verified" if verify else "inventory",
+              "confirmed": verify})
         return
     if plan.run in sessions.runs:
         check(not paths and not sessions.pending and sessions.runs[plan.run][0] == "ssh",
@@ -190,14 +208,19 @@ async def dispatch(args, plan, raw, state, budget, emit):
     emit({"confirmed": True, "remaining_bytes": 0})
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Refused("invalid arguments; see --help")
+
+
 def cli():
-    parser = argparse.ArgumentParser()
+    parser = Parser(prog="SmartLink", allow_abbrev=False)
     sub = parser.add_subparsers(dest="action", required=True)
-    for op in ("audit", "offer", "send", "receive"):
+    for op in ("audit", "recover", "offer", "send", "receive"):
         p = sub.add_parser(op)
         if op != "receive":
             p.add_argument("--state", type=Path, required=True)
-        if op == "audit":
+        if op in ("audit", "recover"):
             continue
         p.add_argument("--manifest", type=Path, required=True)
         p.add_argument("--approve", required=True, help="SHA-256 from the approved local plan")
@@ -206,6 +229,8 @@ def cli():
         if op != "receive":
             p.add_argument("--channel", type=Path, required=True)
         if op == "send":
+            p.add_argument("--verify-content", action="store_true", help="force fresh check of a published task")
+            p.add_argument("--readback-mib", type=int, default=128, help="maximum ciphertext download in MiB")
             p.add_argument("--finalize", action="store_true", help="publish the application ready marker")
         if op in ("send", "receive"):
             for name in ("lan", "ipv6", "tcp"):
@@ -216,7 +241,11 @@ def cli():
 
 def main():
     logging.disable(logging.CRITICAL)
-    args = cli()
+    try:
+        args = cli()
+    except Refused:
+        print("Invalid arguments. See --help.", file=sys.stderr)
+        return 2
     try:
         asyncio.run(run(args), loop_factory=loop_factory)
     except (Exception, KeyboardInterrupt) as exc:
