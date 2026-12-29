@@ -8,20 +8,6 @@ param(
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$root=(Get-Item -LiteralPath $Folder).FullName
-if($root -notmatch '\\work\\FileLab-[a-f0-9]{10}$'){throw 'Use the new FileLab build directory.'}
-$lar=Join-Path $ChannelDir 'Lar.exe'
-$remote='TEMP(Data transmission)'
-$requests=@(Get-ChildItem -LiteralPath $root -File -Filter 'JieSuan24-*.jsq')
-if($requests.Count -ne 1){throw 'Start Owner.exe --owner and wait for its request.'}
-$stem=$requests[0].BaseName
-if($LocalOnly -and $Action -in 'Send','Finish'){throw 'Local review only.'}
-if($stem -cnotmatch '^JieSuan24-[0-9A-F]{20}$' -or
-    $stem -cne ('JieSuan24-'+(Get-FileHash -LiteralPath $requests[0].FullName).Hash.Substring(0,20))){throw 'Request identity mismatch.'}
-if($Action -eq 'Finish'){
-    [IO.File]::Open((Join-Path $root 'finish.local'),'CreateNew','Write','None').Dispose()
-    return
-}
 function Test-JieSuanSession {
     $state=@(& $lar status 2>&1)
     if($LASTEXITCODE -ne 0 -or $state.Count -ne 1 -or $state[0] -cnotmatch '^OK ONLINE mTLS 1\.3 until (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)$'){
@@ -31,7 +17,8 @@ function Test-JieSuanSession {
     if($end -le [DateTime]::Now){throw 'Channel expired.'}
 }
 function Write-JieSuanTransfer([string]$op,[string]$leaf,[string]$file,[int]$cap){
-    Test-JieSuanSession
+    try{Test-JieSuanSession}
+    catch{throw [Security.SecurityException]::new('Channel unavailable or expired. Stop without retry.', $_.Exception)}
     $watch=[Diagnostics.Stopwatch]::StartNew()
     if($op -eq 'put'){$response=@(& $lar put $leaf "$remote\$leaf" 2>&1)}
     else{$response=@(& $lar get "$remote\$leaf" $leaf 2>&1)}
@@ -59,47 +46,62 @@ function Confirm-JieSuanPacket($path,$receipt,$length){
        $item.Length -ne $length -or $receipt.bytes -ne $length -or
        (Get-FileHash -LiteralPath $path).Hash -cne $receipt.sha256){throw 'Return packet evidence mismatch.'}
 }
-$entries=@()
-if(!$LocalOnly){
-    Test-JieSuanSession
-    $items=@(& $lar list $remote 2>&1)
-    if($LASTEXITCODE -ne 0){throw 'Cannot verify remote directory.'}
-    $entries=@($items|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.[a-z0-9.]+$')})
+# Failure to establish the trial, session or directory invalidates the whole scan.
+try{
+    $root=(Get-Item -LiteralPath $Folder).FullName
+    if($root -notmatch '\\work\\FileLab-[a-f0-9]{10}$'){throw 'Use the new FileLab build directory.'}
+    $lar=Join-Path $ChannelDir 'Lar.exe'
+    $remote='TEMP(Data transmission)'
+    $requests=@(Get-ChildItem -LiteralPath $root -File -Filter 'JieSuan24-*.jsq')
+    if($requests.Count -ne 1){throw 'Start Owner.exe --owner and wait for its request.'}
+    $stem=$requests[0].BaseName
+    if($LocalOnly -and $Action -in 'Send','Finish'){throw 'Local review only.'}
+    if($stem -cnotmatch '^JieSuan24-[0-9A-F]{20}$' -or
+        $stem -cne ('JieSuan24-'+(Get-FileHash -LiteralPath $requests[0].FullName).Hash.Substring(0,20))){throw 'Request identity mismatch.'}
+    if($Action -eq 'Finish'){
+        [IO.File]::Open((Join-Path $root 'finish.local'),'CreateNew','Write','None').Dispose()
+        return
+    }
+    $entries=@()
+    if(!$LocalOnly){
+        Test-JieSuanSession
+        $items=@(& $lar list $remote 2>&1)
+        if($LASTEXITCODE -ne 0){throw 'Cannot verify remote directory.'}
+        $entries=@($items|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.[a-z0-9.]+$')})
+    }
+    $replyPattern='^'+[regex]::Escape($stem)+'\.(r[a-f0-9]{12}\.jlg|(cpu|cuda)\.jsb|render\.jri)$'
+    if($LocalOnly -or $IncludeCached -or $Action -notin 'Send','List'){
+        # Include saved packets and completed GETs even when the remote copy has gone.
+        $cached=@{}
+        $downloads=@(Get-JieSuanDownloads)
+        foreach($entry in $downloads){$cached[$entry.file]=$entry.bytes}
+        # A successful GET can leave only an Inbox file if the process exited before journaling.
+        # Discover all matching files, including orphans. Validate each in its own action
+        # before accepting it or requesting a GET, so another device can still be reviewed.
+        $inbox=Join-Path $ChannelDir 'Inbox'
+        if(Test-Path -LiteralPath $inbox){
+            $inboxInfo=Get-Item -LiteralPath $inbox -Force
+            if(!$inboxInfo.PSIsContainer -or $inboxInfo.Attributes -band [IO.FileAttributes]::ReparsePoint){
+                throw 'Invalid Inbox.'
+            }
+            foreach($packet in Get-ChildItem -LiteralPath $inbox -File -Force -Filter "$stem.*"){
+                if($packet.Name -cnotmatch $replyPattern){continue}
+                $cached[$packet.Name]=$packet.Length
+            }
+        }
+        foreach($packet in Get-ChildItem -LiteralPath $root -File -Filter "$stem.*"){
+            if($packet.Name -cmatch $replyPattern){$cached[$packet.Name]=$packet.Length}
+        }
+        foreach($leaf in $cached.Keys){
+            if(!@($entries | Where-Object {($_ -split '\s+')[2] -ceq $leaf}).Count){
+                $entries+="F $($cached[$leaf]) $leaf"
+            }
+        }
+    }
+    if($Action -eq 'List'){$entries;return}
+}catch{
+    throw [Security.SecurityException]::new($_.Exception.Message, $_.Exception)
 }
-$replyPattern='^'+[regex]::Escape($stem)+'\.(r[a-f0-9]{12}\.jlg|(cpu|cuda)\.jsb|render\.jri)$'
-if($LocalOnly -or $IncludeCached -or $Action -notin 'Send','List'){
-    # Include saved packets and completed GETs even when the remote copy has gone.
-    $cached=@{}
-    $downloads=@(Get-JieSuanDownloads)
-    foreach($entry in $downloads){$cached[$entry.file]=$entry.bytes}
-    # A successful GET can leave only an Inbox file if the process exited before journaling.
-    # Check every matching packet before accepting any result or requesting a new download.
-    $inbox=Join-Path $ChannelDir 'Inbox'
-    if(Test-Path -LiteralPath $inbox){
-        $inboxInfo=Get-Item -LiteralPath $inbox -Force
-        if(!$inboxInfo.PSIsContainer -or $inboxInfo.Attributes -band [IO.FileAttributes]::ReparsePoint){
-            throw 'Invalid Inbox.'
-        }
-        foreach($packet in Get-ChildItem -LiteralPath $inbox -File -Force -Filter "$stem.*"){
-            if($packet.Name -cnotmatch $replyPattern){continue}
-            $proof=@($downloads | Where-Object {$_.file -ceq $packet.Name})
-            if($proof.Count -ne 1){throw 'Missing or ambiguous Inbox download receipt. Inspect before retrying.'}
-            $limit=if($packet.Extension -ceq '.jsb'){40000}elseif($packet.Extension -ceq '.jlg'){16384}else{581632}
-            if($packet.Length -le 412 -or $packet.Length -gt $limit){throw 'Unexpected Inbox packet length.'}
-            Confirm-JieSuanPacket $packet.FullName $proof[0] $packet.Length
-            $cached[$packet.Name]=$packet.Length
-        }
-    }
-    foreach($packet in Get-ChildItem -LiteralPath $root -File -Filter "$stem.*"){
-        if($packet.Name -cmatch $replyPattern){$cached[$packet.Name]=$packet.Length}
-    }
-    foreach($leaf in $cached.Keys){
-        if(!@($entries | Where-Object {($_ -split '\s+')[2] -ceq $leaf}).Count){
-            $entries+="F $($cached[$leaf]) $leaf"
-        }
-    }
-}
-if($Action -eq 'List'){$entries;return}
 if($Action -eq 'Send'){
     if($entries.Count){throw 'A matching transfer exists. Check before retrying.'}
     foreach($ext in 'jsq','exe'){
@@ -119,14 +121,19 @@ $cap=@{CPU=40000;CUDA=40000;Render=581632;Logs=16384}[$Action]
 $pattern=@{CPU='cpu\.jsb';CUDA='cuda\.jsb';Render='render\.jri';Logs='r[0-9a-f]{12}\.jlg'}[$Action]
 $rows=@($entries|Where-Object {$_ -cmatch ('^F\s+\d+\s+'+[regex]::Escape($stem)+'\.'+$pattern+'$')})
 if(!$rows.Count -or $rows.Count -gt 20 -or ($Action -ne 'Logs' -and $rows.Count -ne 1)){throw 'Return packet unavailable or ambiguous.'}
-foreach($row in $rows){
+function Receive-JieSuanPacket([string]$row){
     $columns=$row -split '\s+'
     if([long]$columns[1] -gt $cap -or [long]$columns[1] -le 412){throw 'Unexpected length.'}
     $leaf=$columns[2]
     $dst=Join-Path $root $leaf
     $file=Join-Path (Join-Path $ChannelDir 'Inbox') $leaf
-    $download=@(Get-JieSuanDownloads | Where-Object {$_.file -ceq $leaf})
-    if(!$download.Count -and !(Test-Path -LiteralPath $dst) -and !(Test-Path -LiteralPath $file) -and !$LocalOnly){
+    $download=@($downloads | Where-Object {$_.file -ceq $leaf})
+    $inInbox=Test-Path -LiteralPath $file
+    if($inInbox){
+        if($download.Count -ne 1){throw 'Missing or ambiguous Inbox download receipt. Inspect before retrying.'}
+        Confirm-JieSuanPacket $file $download[0] $columns[1]
+    }
+    if(!$download.Count -and !(Test-Path -LiteralPath $dst) -and !$inInbox -and !$LocalOnly){
         Write-JieSuanTransfer 'get' $leaf $file $cap
         $download=@(Get-JieSuanDownloads | Where-Object {$_.file -ceq $leaf})
     }
@@ -166,3 +173,14 @@ foreach($row in $rows){
         Write-Output "Received and decrypted $plain"
     }
 }
+$failures=@()
+$duplicates=@($rows | Group-Object {($_ -split '\s+')[2]} | Where-Object {$_.Count -gt 1} | ForEach-Object {$_.Name})
+foreach($row in $rows){
+    $leaf=($row -split '\s+')[2]
+    try{
+        if($leaf -cin $duplicates){throw 'Ambiguous return packet.'}
+        Receive-JieSuanPacket $row
+    }catch [Security.SecurityException]{throw}
+    catch{$failures+="$leaf - $($_.Exception.Message)"}
+}
+if($failures.Count){throw ($failures -join [Environment]::NewLine)}

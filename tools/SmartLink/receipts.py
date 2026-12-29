@@ -185,6 +185,7 @@ class Sessions:
             self.active = plan.run
 
     def record(self, plan, mode):
+        check(not os.path.lexists(self.state/"ready.weights.json"), "already published")
         event = dict(run=plan.run, mode=mode, manifest=self.source, plan=digest(plan.data()))
         check(read(self.state/plan.leaf("manifest"), 192*1024) == plan.data(), "local plan")
         self.apply(plan, event)

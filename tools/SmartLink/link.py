@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from direct import Path as Direct, loop_factory
 from mailbox_link import Lar, Local
 from model import Block, Budget, Plan, Refused, check, digest, directory, encode, publish, read, single_writer
-from receipts import append_record, audit, history, recover
+from receipts import append_record, audit, history, key_id, log_bytes, recover
 from router import provide, transfer, verify_peer
 
 
@@ -39,11 +40,13 @@ def journal(sessions, plan, row, route, seconds):
     if route in ("recovered", "readback"):
         item["recovered"] = True
     append_record(sessions.state/"out.jsonl", item)
+    return item
 
 
 async def check_inventory(lar, rows):
     items = await lar.inventory()
     check(all(items.get(n) == r["size"] for n, r in rows.items()), "confirmed block missing or changed")
+    return items
 
 
 async def check_contents(lar, rows, budget, session=None):
@@ -66,24 +69,61 @@ async def check_contents(lar, rows, budget, session=None):
     await check_inventory(lar, rows)
 
 
-async def finalize(state, lar, budget, session=None):
-    # The application still authenticates each blob and the assembled weights before loading.
-    budget.left()
-    tag, expected, rows, sessions = history(state)
-    sessions.validate(lar.plan)
+def publication_state(state, plan):
+    # Parse the exact journals we fingerprint, including earlier plans and finished.
+    logs = {k: log_bytes(state/(k+".jsonl")) for k in ("sessions", "out")}
+    tag, expected, rows, sessions = history(state, logs)
+    sessions.validate(plan)
+    check(read(state/plan.leaf("manifest"), 192*1024) == plan.data(), "local plan")
     check(not sessions.pending, "missing authenticated finished")
-    check(not any(g.get("synthetic") for g in json.loads(read(state/"blocks.json",2<<20))),
-          "measurement only")
-    check(tag == lar.plan.tag and set(expected) == set(rows), "incomplete receipts")
-    await check_contents(lar, rows, budget, session)
+    source = read(state/"blocks.json", 2<<20)
+    check(digest(source) == sessions.source and tag == plan.tag, "source changed")
+    check(not any(g.get("synthetic") for g in json.loads(source)), "measurement only")
+    binding = (sessions.source, key_id(state), plan.mode, digest(logs["sessions"]))
+    return binding, expected, rows, sessions, logs["out"]
+
+
+async def finalize(state, lar, budget, session=None, *, reconcile=False):
+    # Keep the writer lock through the last local check and the exclusive rename.
+    budget.left()
+    plan = lar.plan
+    binding, expected, rows, sessions, ledger = publication_state(state, plan)
+    missing = []
+    scope = dict(rows)
+    if reconcile:
+        check(session is None and plan.mode == "ssh" and plan.run in sessions.runs
+              and not os.path.lexists(state/"ready.weights.json"), "unexpected recovery")
+        # No uploads in this path. Authenticate every block in a single final pass.
+        for b in plan.blocks:
+            if b.name not in rows:
+                check(b.name in expected and b.size == expected[b.name][0]+28, "recovery scope")
+                missing.append(b)
+                scope[b.name] = dict(size=b.size, sha=b.sha)
+    check(set(expected) == set(scope), "incomplete receipts")
+    await check_contents(lar, scope, budget, session)
 
     def before_publish():
         budget.left()
-        check(digest(read(state/"blocks.json", 2<<20)) == sessions.source, "source changed")
+        current, wanted, recorded, _, raw = publication_state(state, plan)
+        check(current == binding and wanted == expected and recorded == rows and raw == ledger,
+              "publication state changed")
+        budget.left()
 
-    before_publish()
+    if missing:
+        before_publish()
+        appended = []
+        for b in missing:
+            budget.left()
+            row = journal(sessions, plan, b, "readback", 0)
+            rows[b.name] = row
+            appended.append(encode(row) + b"\n")
+        if ledger and not ledger.endswith(b"\n"):
+            ledger += b"\n"
+        ledger += b"".join(appended)
+    check(set(expected) == set(rows), "incomplete receipts")
     path = state/"ready.weights.json"
     if path.exists():
+        before_publish()
         check(audit(state)["ready_record"], "ready")
     else:
         proof = dict(stamp=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -150,6 +190,10 @@ async def dispatch(args, plan, raw, state, budget, emit):
         check(row.name in expected and row.size == expected[row.name][0]+28, "sealed block")
     known = {n: r["sha"] for n, r in rows.items() if n in allowed}
     check(all(b.name not in known or known[b.name] == b.sha for b in plan.blocks), "receipt")
+    prior = os.path.lexists(state/"ready.weights.json")
+    if prior:
+        check(args.action == "send" and plan.run in sessions.runs and audit(state)["ready_record"],
+              "already published; use the original plan with --finalize --verify-content")
     lar = Lar(directory(args.channel), plan, budget)
     cap = getattr(args, "readback_mib", 128)
     check(0 <= cap <= 32769, "readback budget")
@@ -171,8 +215,7 @@ async def dispatch(args, plan, raw, state, budget, emit):
         check(not any(g.get("synthetic") for g in json.loads(read(state/"blocks.json", 2<<20))),
               "measurement only")
         check(set(expected) == set(rows) | allowed, "incomplete final plan")
-    if rows:
-        await check_inventory(lar, rows)
+    items = await check_inventory(lar, rows) if rows else None
     if force:
         check(args.finalize, "verify-content requires finalize")
     fresh_pair = paths and plan.run not in sessions.runs
@@ -180,9 +223,6 @@ async def dispatch(args, plan, raw, state, budget, emit):
         if sessions.pending:
             emit({"remaining_bytes": 0, "verification": "pending"})
             raise Refused("missing authenticated finished; re-pair with fresh plan")
-        prior = (state/"ready.weights.json").exists()
-        if prior:
-            check(audit(state)["ready_record"], "ready")
         verify = args.finalize and (force or not prior)
         if verify:
             await finalize(state, lar, budget)
@@ -195,9 +235,19 @@ async def dispatch(args, plan, raw, state, budget, emit):
               "fresh paired plan required")
     else:
         sessions.record(plan, plan.mode)
+    final_readback = 0
+    if args.finalize:
+        final_readback = sum(size + 28 for n, (size, _) in expected.items() if not paths or n not in allowed)
+        if not paths:
+            if items is None:
+                items = await lar.inventory()
+            if all(n in items for n in expected):
+                await finalize(state, lar, budget, reconcile=True)
+                emit({"confirmed": True, "remaining_bytes": 0, "action": "no_upload", "verification": "verified"})
+                return
     session = await transfer(plan, lar, paths, lar.src, budget, known,
                              lambda *values: journal(sessions, plan, *values), emit,
-                             verify=args.finalize)
+                             verify=args.finalize, final_readback=final_readback)
     budget.left()
     if paths:
         check(session is not None, "missing authenticated finished")

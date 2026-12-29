@@ -17,7 +17,9 @@ class Local:
 
     async def inventory(self):
         self.budget.left()
-        return {f.name: f.lstat().st_size for f in directory(self.root).iterdir() if f.is_file()}
+        # A writer can rename its private staging file between enumeration and stat.
+        return {f.name: f.lstat().st_size for f in directory(self.root).iterdir()
+                if f.suffix in (".bin", ".sl") and f.is_file()}
 
     def arrived(self, name):
         self.budget.left()

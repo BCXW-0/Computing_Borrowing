@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Folder,
     [Parameter(Mandatory)][string]$ChannelDir,
     [Parameter(Mandatory)][ValidateSet('CPU','CUDA')][string]$Device,
-    [switch]$LocalOnly
+    [switch]$LocalOnly,
+    [switch]$SkipProviderTiming
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -57,7 +58,8 @@ $verifyUs=$null
 $cost=@($log | Where-Object {$_ -cmatch "^COST SHA256=$sha verifyUs=(\d+) localMacSaved=0$"})
 if($cost.Count -eq 1 -and $cost[0] -cmatch 'verifyUs=(\d+)'){$verifyUs=[long]$Matches[1]}
 $queueUs=$null;$workerUs=$null;$cleanupUs=$null
-$messages=@(Get-ChildItem -LiteralPath $root -File -Filter 'r*.jlg.txt')
+$messages=@()
+if(!$SkipProviderTiming){$messages=@(Get-ChildItem -LiteralPath $root -File -Filter 'r*.jlg.txt')}
 if($messages.Count){
     $null=& (Join-Path $PSScriptRoot 'Link.ps1') -Folder $root -ChannelDir $ChannelDir -Action Logs -LocalOnly
     foreach($file in $messages){

@@ -47,7 +47,7 @@ class LocalLar(Lar):
             return "OK ONLINE mTLS 1.3 until 2099-01-01 00:00:00"
         if op == "list":
             assert args[1] == self.remote
-            files = [n for n in self.root.iterdir() if n.is_file()]
+            files = [n for n in self.root.iterdir() if n.suffix != ".partial" and n.is_file()]
             return "\n".join([f"F\t{n.stat().st_size}\t{n.name}" for n in files]+[f"OK {len(files)} entries"])
         _, source, target = args
         name = source.split("\\")[-1]
@@ -271,7 +271,18 @@ class Test(ReviewCases, unittest.TestCase):
         self.assertEqual(audit(self.state)["routes"]["readback"]["blocks"],2)
 
     def test_ssh_after_probes(self):
-        self.assertEqual(asyncio.run(self.pair(["lan"])),0)
+        # Keep real probe traffic but control relative rates. Local fsync jitter
+        # can legitimately make either route faster on a loaded Windows runner.
+        real = router.calibrate
+        async def baseline(*args):
+            selection = await real(*args)
+            self.assertGreater(selection.tracks["lan"].rate(), 0)
+            self.assertGreater(selection.tracks["ssh"].rate(), 0)
+            selection.tracks["ssh"] = Sample([100*MIB]*3)
+            selection.tracks["lan"] = Sample([MIB]*3)
+            return selection
+        with patch.object(router, "calibrate", baseline):
+            self.assertEqual(asyncio.run(self.pair(["lan"])),0)
         self.assertEqual(len(self.lar.writes),2)
 
     def test_udp_and_tcp(self):

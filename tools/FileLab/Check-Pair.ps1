@@ -21,6 +21,7 @@ try{
     & python .\tools\TwinLab\verify_results.py "$folder\results-cpu" 4
     if($LASTEXITCODE -ne 0){throw 'Independent output check failed.'}
     & .\tests\FileLabReceive.ps1 -Folder $folder
+    & .\tests\FileLabIsolation.ps1 -Folder $folder
     $fixture=Join-Path $folder 'regression'
     [void][IO.Directory]::CreateDirectory($fixture)
     Copy-Item -LiteralPath "$folder\LocalPair.exe" -Destination $fixture

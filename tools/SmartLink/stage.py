@@ -27,6 +27,8 @@ def _stage(state, outbox, weights, box, expires, now, mode, recheck):
                       ("STOP_LINK", "ended.json", "STOP_HYBRID", "HOLD")), "stopped")
 
     active()
+    check(not os.path.lexists(state/"ready.weights.json"),
+          "already published; use the original plan with --finalize --verify-content")
     tag, expected, rows, sessions = history(state)
     check(mode in ("paired", "ssh") and (not recheck or mode == "paired"), "authorization mode")
     policy = state/"task-mode.json"

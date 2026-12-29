@@ -24,6 +24,127 @@ def standalone(test):
 
 
 class ReviewCases:
+    def publication_faults(self):
+        paired = self.mode == "paired"
+        for i, name in enumerate(("model-proof.bin", "task-mode.json", "out.jsonl", "sessions.jsonl",
+                                  "both-bindings", "valid-receipt-edit")):
+            with self.subTest(mode=self.mode, name=name):
+                if i:
+                    self.setUp()
+                path = self.state/name
+                original = self.lar._readback
+                hits = []
+
+                async def damage(leaf, cap):
+                    data = await original(leaf, cap)
+                    if leaf == (self.plan.leaf("verified") if paired else self.plan.blocks[-1].name):
+                        hits.append(leaf)
+                        if name == "both-bindings":
+                            proof = os.urandom(28)
+                            (self.state/"model-proof.bin").write_bytes(proof)
+                            mode = self.state/"task-mode.json"
+                            policy = json.loads(mode.read_bytes())
+                            policy[-1] = link.digest(proof)
+                            mode.write_bytes(link.encode(policy))
+                        elif name == "valid-receipt-edit":
+                            log = self.state/"out.jsonl"
+                            rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+                            rows[-1]["seconds"] += 1
+                            log.write_bytes(b"".join(link.encode(r)+b"\n" for r in rows))
+                        else:
+                            raw = path.read_bytes()
+                            path.write_bytes(raw[:-16] if name.endswith(".jsonl") else bytes(len(raw)))
+                    return data
+
+                with patch.object(self.lar, "_readback", damage), self.assertRaises(Refused):
+                    asyncio.run(self.together(ready=True) if paired else self.entry(ready=True))
+                self.assertEqual(len(hits), 1)
+                self.assertFalse((self.state/"ready.weights.json").exists())
+                self.assertEqual(len(self.lar.writes), 2)
+                self.assertEqual(len(list(self.lar.inbox.glob("*.bin"))), 0 if paired else 2)
+
+    @standalone
+    def test_ssh_publication_faults(self):
+        self.publication_faults()
+
+    def test_paired_publication_faults(self):
+        self.publication_faults()
+
+    @standalone
+    def test_recovery_checks_again_at_ready_rename(self):
+        import model
+        asyncio.run(self.entry())
+        (self.state/"out.jsonl").unlink()
+        original = model.read
+        def change(path, *args):
+            data = original(path, *args)
+            if path.parent == self.state and path.suffix == ".partial":
+                (self.state/"model-proof.bin").write_bytes(bytes(28))
+            return data
+        with patch.object(model, "read", change), self.assertRaisesRegex(Refused, "task mode"):
+            asyncio.run(self.entry(ready=True))
+        self.assertFalse((self.state/"ready.weights.json").exists())
+        self.assertFalse(list(self.state.glob("*.partial")))
+        self.assertEqual(len(self.lar.writes), 2)
+
+    @standalone
+    def test_lost_ack_preserves_final_budget(self):
+        self.lar.lost = True
+        with self.assertRaisesRegex(Refused, "readback budget"):
+            asyncio.run(self.entry(ready=True, cap=3))
+        self.assertEqual(self.lar.writes, [self.plan.blocks[0].name])
+        self.assertFalse(list(self.lar.inbox.glob("*.bin")))
+        self.assertFalse(audit(self.state)["ready_record"])
+        self.lar.lost = False
+        asyncio.run(self.entry(ready=True, cap=5))
+        self.assertEqual(self.lar.writes, [b.name for b in self.plan.blocks])
+        self.assertTrue(audit(self.state)["ready_record"])
+
+    def test_published_journals_are_closed(self):
+        spare = self.restage()
+        asyncio.run(self.together(ready=True))
+        def snapshot():
+            return {p.name: p.read_bytes() for p in self.state.iterdir()
+                    if p.name not in ("routes.jsonl", "transfer.lock")}
+        baseline = snapshot()
+        with self.assertRaisesRegex(Refused, "published"):
+            self.restage()
+        for op in ("offer", "send"):
+            with self.assertRaisesRegex(Refused, "published"):
+                asyncio.run(self.entry(True, True, spare, op))
+        asyncio.run(self.entry(True, True, force=True))
+        self.assertEqual(snapshot(), baseline)
+        self.assertTrue(audit(self.state)["ready_record"])
+        self.assertEqual(len(self.lar.writes), 2)
+
+    @standalone
+    def test_missing_ledger_no_upload_one_read_per_block(self):
+        asyncio.run(self.entry())
+        (self.state/"out.jsonl").unlink()
+        asyncio.run(self.entry(ready=True, cap=3))
+        self.assertEqual(len(list(self.lar.inbox.glob("*.bin"))), 2)
+        self.assertEqual(len(self.lar.writes), 2)
+        self.assertEqual(audit(self.state)["routes"]["readback"]["blocks"], 2)
+        self.assertTrue(audit(self.state)["ready_record"])
+
+    @standalone
+    def test_mixed_recovery_preflights_both_passes(self):
+        first, last = self.plan.blocks
+        publish(self.root, first.name, first.load(self.src))
+        with self.assertRaisesRegex(Refused, "readback budget"):
+            asyncio.run(self.entry(ready=True, cap=3))
+        self.assertFalse(self.lar.writes)
+        self.assertFalse(list(self.lar.inbox.glob("*.bin")))
+        self.assertEqual(audit(self.state)["confirmed"], 0)
+        original = self.lar.put
+        async def change_after_recovery(*args, **kwargs):
+            await original(*args, **kwargs)
+            (self.root/first.name).write_bytes(bytes(first.size))
+        with patch.object(self.lar, "put", change_after_recovery), self.assertRaisesRegex(Refused, "conflict"):
+            asyncio.run(self.entry(ready=True, cap=5))
+        self.assertEqual(self.lar.writes, [last.name])
+        self.assertFalse(audit(self.state)["ready_record"])
+
     def restage(self, box=None):
         return stage(self.state, self.src, self.weights, box or self.box, self.plan.expires,
                      mode=self.mode, recheck=self.mode == "paired")

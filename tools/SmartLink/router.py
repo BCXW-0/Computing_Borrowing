@@ -319,13 +319,16 @@ async def retire(plan, box, session, budget, index):
 
 
 async def transfer(plan, box, paths, source, budget, confirmed, record, report=lambda _: None,
-                   *, verify=False):
+                   *, verify=False, final_readback=0):
     plan.check_paths(paths)
     check(set(confirmed) <= {row.name for row in plan.blocks}, "scope")
     items = await box.inventory()
     pending = []
-    box.preflight(sum(row.size for row in plan.blocks
-                      if row.name in items and row.name not in confirmed))
+    # Recovery before any write and fresh verification after the last write are
+    # separate reads. Reserve space for both before fetching or dispatching data.
+    check(final_readback >= 0, "readback size")
+    box.preflight(final_readback + sum(row.size for row in plan.blocks
+                                      if row.name in items and row.name not in confirmed))
     for index, row in enumerate(plan.blocks):
         budget.left()
         check(row.name not in confirmed or confirmed[row.name] == row.sha, "receipt conflict")
@@ -384,7 +387,10 @@ async def transfer(plan, box, paths, source, budget, confirmed, record, report=l
                 try:
                     await box.put(row.name, data, dispatch_by=dispatch_by)
                 except NETWORK:
-                    if not await sync_one(box, row, await box.inventory()):
+                    items = await box.inventory()
+                    if row.name in items:
+                        box.preflight(final_readback + row.size)
+                    if not await sync_one(box, row, items):
                         raise Refused("uncertain upload; reconcile on resume") from None
                     key = "readback"
             seconds = time.perf_counter()-started
